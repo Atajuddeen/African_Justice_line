@@ -1,0 +1,54 @@
+name: justiceline-africa-local
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: justiceline_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: justiceline
+      POSTGRES_PASSWORD: justiceline_dev_pw
+      POSTGRES_DB: justiceline_dev
+    ports:
+      - "5432:5432"
+    volumes:
+      - justiceline_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U justiceline -d justiceline_dev"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: justiceline_redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    ports:
+      - "6379:6379"
+    volumes:
+      - justiceline_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  minio:
+    image: minio/minio:latest
+    container_name: justiceline_minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: justiceline_minio
+      MINIO_ROOT_PASSWORD: justiceline_minio_dev_pw
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - justiceline_minio_data:/data
+
+volumes:
+  justiceline_pg_data:
+  justiceline_redis_data:
+  justiceline_minio_data:

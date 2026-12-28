@@ -1,0 +1,1106 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================================
+// 1. MULTI-COUNTRY ADMINISTRATIVE HIERARCHY
+// ============================================================================
+
+model Country {
+  id                  String                    @id @default(cuid())
+  isoCode             String                    @unique @db.VarChar(8)
+  name                String                    @db.VarChar(120)
+  officialName        String?                   @db.VarChar(200)
+  defaultLanguage     String                    @default("en") @db.VarChar(16)
+  supportedLanguages  String[]                  @default(["en"])
+  currencyCode        String?                   @db.VarChar(8)
+  phonePrefix         String?                   @db.VarChar(16)
+  status              String                    @default("INACTIVE") // ACTIVE, INACTIVE, PILOT
+  operationalSettings Json?
+  createdAt           DateTime                  @default(now())
+  updatedAt           DateTime                  @updatedAt
+
+  levelTypes          AdministrativeLevelType[]
+  divisions           AdministrativeDivision[]
+  territoryAssignments TerritoryAssignment[]
+  institutions        Institution[]
+  legalSources        LegalSource[]
+  courtCases          CourtCase[]
+  clientCases         ClientCase[]
+  lawyers             Lawyer[]
+  supportTickets      SupportTicket[]
+
+  @@index([status])
+  @@map("countries")
+}
+
+model AdministrativeLevelType {
+  id          String                   @id @default(cuid())
+  countryId   String
+  levelRank   Int                      // 1 = State/Province, 2 = LGA/County/District, 3 = City/Town/Municipality
+  name        String                   @db.VarChar(80) // e.g. "State", "Local Government Area", "City"
+  pluralName  String?                  @db.VarChar(80)
+  description String?
+  createdAt   DateTime                 @default(now())
+  updatedAt   DateTime                 @updatedAt
+
+  country     Country                  @relation(fields: [countryId], references: [id], onDelete: Cascade)
+  divisions   AdministrativeDivision[]
+
+  @@unique([countryId, levelRank])
+  @@map("administrative_level_types")
+}
+
+model AdministrativeDivision {
+  id               String                   @id @default(cuid())
+  countryId        String
+  levelTypeId      String
+  parentDivisionId String?
+  code             String?                  @db.VarChar(40)
+  displayName      String                   @db.VarChar(160)
+  officialName     String?                  @db.VarChar(200)
+  status           String                   @default("ACTIVE") // ACTIVE, INACTIVE
+  metadata         Json?
+  createdAt        DateTime                 @default(now())
+  updatedAt        DateTime                 @updatedAt
+
+  country              Country                  @relation(fields: [countryId], references: [id], onDelete: Cascade)
+  levelType            AdministrativeLevelType  @relation(fields: [levelTypeId], references: [id])
+  parent               AdministrativeDivision?  @relation("DivisionHierarchy", fields: [parentDivisionId], references: [id])
+  children             AdministrativeDivision[] @relation("DivisionHierarchy")
+  territoryAssignments TerritoryAssignment[]
+  institutions         Institution[]
+  legalSources         LegalSource[]
+  clientCases          ClientCase[]
+  lawyers              Lawyer[]
+
+  @@index([countryId, status])
+  @@index([parentDivisionId])
+  @@index([levelTypeId])
+  @@map("administrative_divisions")
+}
+
+// ============================================================================
+// 2. USERS, ROLES, PERMISSIONS & TERRITORY ACCESS CONTROL
+// ============================================================================
+
+model User {
+  id                 String    @id @default(cuid())
+  email              String?   @unique @db.VarChar(180)
+  phone              String?   @unique @db.VarChar(40)
+  passwordHash       String    @db.VarChar(255)
+  status             String    @default("ACTIVE") // ACTIVE, SUSPENDED, PENDING
+  mfaEnabled         Boolean   @default(false)
+  mfaSecretEncrypted String?   @db.VarChar(255)
+  preferredLanguage  String    @default("en") @db.VarChar(16)
+  isTestAccount      Boolean   @default(false)
+  lastLoginAt        DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  profile               UserProfile?
+  roleAssignments       UserRoleAssignment[]
+  territoryAssignments  TerritoryAssignment[]
+  lawyerProfile         Lawyer?
+  clientCases           ClientCase[]           @relation("CaseClient")
+  caseParticipations    CaseParticipant[]
+  caseAccessLogs        CaseAccessLog[]
+  submittedSources      LegalSource[]          @relation("SourceSubmitter")
+  legalSourceReviews    LegalSourceReview[]
+  legalResearchSessions LegalResearchSession[]
+  sentMessages          Message[]              @relation("MessageSender")
+  notifications         Notification[]
+  auditLogs             AuditLog[]
+  supportTicketsCreated SupportTicket[]        @relation("TicketCreator")
+  supportTicketsAssigned SupportTicket[]       @relation("TicketAssignee")
+  passwordResetTokens   PasswordResetToken[]
+  aiConversations       AiConversation[]
+
+  @@index([status])
+  @@map("users")
+}
+
+model UserProfile {
+  id                    String   @id @default(cuid())
+  userId                String   @unique
+  fullName              String   @db.VarChar(160)
+  displayName           String?  @db.VarChar(120)
+  countryId             String?
+  divisionId            String?
+  safeContactMethod     String   @default("IN_APP") // IN_APP, PHONE, SMS, EMAIL, DISCREET
+  safeContactNotes      String?
+  discreetModeEnabled   Boolean  @default(false)
+  avatarUrl             String?
+  bio                   String?
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  user                  User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_profiles")
+}
+
+model Role {
+  id              String               @id @default(cuid())
+  code            String               @unique @db.VarChar(64)
+  name            String               @db.VarChar(120)
+  category        String               @db.VarChar(40) // GLOBAL, TERRITORY, LEGAL_OPS, EXTERNAL
+  hierarchyRank   Int                  @default(100)   // Lower number = higher authority
+  requiresMfa     Boolean              @default(false)
+  description     String?
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+
+  rolePermissions RolePermission[]
+  userAssignments UserRoleAssignment[]
+
+  @@map("roles")
+}
+
+model Permission {
+  id              String           @id @default(cuid())
+  code            String           @unique @db.VarChar(80)
+  module          String           @db.VarChar(40)
+  description     String?
+  createdAt       DateTime         @default(now())
+
+  rolePermissions RolePermission[]
+
+  @@map("permissions")
+}
+
+model RolePermission {
+  id           String     @id @default(cuid())
+  roleId       String
+  permissionId String
+  createdAt    DateTime   @default(now())
+
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@unique([roleId, permissionId])
+  @@map("role_permissions")
+}
+
+model UserRoleAssignment {
+  id           String    @id @default(cuid())
+  userId       String
+  roleId       String
+  assignedById String?
+  status       String    @default("ACTIVE")
+  expiresAt    DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role         Role      @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, roleId])
+  @@index([userId, status])
+  @@map("user_role_assignments")
+}
+
+model TerritoryAssignment {
+  id          String                  @id @default(cuid())
+  userId      String
+  countryId   String
+  divisionId  String?                 // Null means whole-country authority
+  scopeLevel  String                  @db.VarChar(32) // COUNTRY, STATE, LGA, CITY
+  assignedById String?
+  status      String                  @default("ACTIVE")
+  createdAt   DateTime                @default(now())
+  updatedAt   DateTime                @updatedAt
+
+  user        User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  country     Country                 @relation(fields: [countryId], references: [id], onDelete: Cascade)
+  division    AdministrativeDivision? @relation(fields: [divisionId], references: [id], onDelete: Cascade)
+
+  @@index([userId, status])
+  @@index([countryId, divisionId])
+  @@map("territory_assignments")
+}
+
+model PasswordResetToken {
+  id        String    @id @default(cuid())
+  userId    String
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("password_reset_tokens")
+}
+
+// ============================================================================
+// 3. PUBLIC INSTITUTIONS & LEGAL SOURCE DATABASE (VERIFIED SOURCE OF TRUTH)
+// ============================================================================
+
+model Institution {
+  id                String                  @id @default(cuid())
+  countryId         String
+  divisionId        String?
+  name              String                  @db.VarChar(180)
+  shortName         String?                 @db.VarChar(40) // e.g., NPF, FRSC, NIS
+  category          String                  @db.VarChar(60) // POLICE, TRAFFIC, COURT, MINISTRY, REGULATOR, IMMIGRATION
+  enablingLawTitle  String?                 @db.VarChar(250)
+  mandateSummary    String?
+  statutoryLimits   String?
+  complaintChannels Json?
+  isTestData        Boolean                 @default(false)
+  status            String                  @default("ACTIVE")
+  createdAt         DateTime                @default(now())
+  updatedAt         DateTime                @updatedAt
+
+  country           Country                 @relation(fields: [countryId], references: [id], onDelete: Cascade)
+  division          AdministrativeDivision? @relation(fields: [divisionId], references: [id])
+
+  @@index([countryId, category])
+  @@map("institutions")
+}
+
+model LegalSource {
+  id                   String                  @id @default(cuid())
+  countryId            String
+  divisionId           String?
+  jurisdictionLabel    String                  @db.VarChar(160)
+  title                String                  @db.VarChar(300)
+  shortCitation        String?                 @db.VarChar(120)
+  instrumentType       String                  @db.VarChar(60) // CONSTITUTION, ACT, STATE_LAW, REGULATION, SUBSIDIARY, RULES, JUDGMENT, PRACTICE_DIRECTION
+  issuingAuthority     String                  @db.VarChar(200)
+  sourceUrl            String?
+  gazetteDetails       String?
+  enactmentDate        DateTime?
+  publicationDate      DateTime?
+  commencementDate     DateTime?
+  effectiveDate        DateTime?
+  highImpact           Boolean                 @default(false) // Requires dual independent approval
+  isTestData           Boolean                 @default(false)
+  status               String                  @default("SUBMITTED")
+  verificationEvidence Json?
+  submittedById        String?
+  lastReviewedAt       DateTime?
+  nextReviewDate       DateTime?
+  createdAt            DateTime                @default(now())
+  updatedAt            DateTime                @updatedAt
+
+  country              Country                 @relation(fields: [countryId], references: [id])
+  division             AdministrativeDivision? @relation(fields: [divisionId], references: [id])
+  submittedBy          User?                   @relation("SourceSubmitter", fields: [submittedById], references: [id])
+  versions             LegalSourceVersion[]
+  reviews              LegalSourceReview[]
+  amendments           LegalSourceAmendment[]  @relation("AmendedSource")
+  amendingRecords      LegalSourceAmendment[]  @relation("AmendingSource")
+  caseLinks            LegalSourceCaseLink[]
+
+  @@index([countryId, status])
+  @@index([instrumentType])
+  @@map("legal_sources")
+}
+
+model LegalSourceVersion {
+  id             String               @id @default(cuid())
+  legalSourceId  String
+  versionNumber  Int
+  effectiveFrom  DateTime?
+  effectiveTo    DateTime?
+  isCurrent      Boolean              @default(true)
+  fullText       String?
+  checksumSha256 String?              @db.VarChar(64)
+  changeSummary  String?
+  createdAt      DateTime             @default(now())
+
+  legalSource    LegalSource          @relation(fields: [legalSourceId], references: [id], onDelete: Cascade)
+  sections       LegalSourceSection[]
+
+  @@unique([legalSourceId, versionNumber])
+  @@map("legal_source_versions")
+}
+
+model LegalSourceSection {
+  id              String             @id @default(cuid())
+  versionId       String
+  sectionNumber   String             @db.VarChar(64)
+  heading         String?            @db.VarChar(250)
+  bodyText        String
+  subjectTags     String[]           @default([])
+  orderIndex      Int                @default(0)
+  isRepealed      Boolean            @default(false)
+  createdAt       DateTime           @default(now())
+
+  version         LegalSourceVersion @relation(fields: [versionId], references: [id], onDelete: Cascade)
+
+  @@index([versionId, orderIndex])
+  @@map("legal_source_sections")
+}
+
+model LegalSourceReview {
+  id                 String      @id @default(cuid())
+  legalSourceId      String
+  reviewerId         String
+  reviewStage        String      @db.VarChar(60) // AUTHENTICATION, RESEARCH_REVIEW, INDEPENDENT_APPROVAL, SECOND_APPROVAL, RE_VERIFICATION
+  decision           String      @db.VarChar(32) // APPROVED, REJECTED, CHANGES_REQUESTED
+  checklist          Json?       // officialSourceChecked, commencementChecked, amendmentsChecked, repealChecked, courtTreatmentChecked
+  notes              String?
+  createdAt          DateTime    @default(now())
+
+  legalSource        LegalSource @relation(fields: [legalSourceId], references: [id], onDelete: Cascade)
+  reviewer           User        @relation(fields: [reviewerId], references: [id])
+
+  @@index([legalSourceId, reviewStage])
+  @@map("legal_source_reviews")
+}
+
+model LegalSourceAmendment {
+  id                String       @id @default(cuid())
+  legalSourceId     String
+  amendingSourceId  String?
+  amendmentType     String       @db.VarChar(32) // AMENDMENT, PARTIAL_REPEAL, FULL_REPEAL, SUBSTITUTION
+  affectedSections  String?
+  effectiveDate     DateTime?
+  summary           String
+  createdAt         DateTime     @default(now())
+
+  legalSource       LegalSource  @relation("AmendedSource", fields: [legalSourceId], references: [id], onDelete: Cascade)
+  amendingSource    LegalSource? @relation("AmendingSource", fields: [amendingSourceId], references: [id])
+
+  @@map("legal_source_amendments")
+}
+
+model CourtCase {
+  id               String                @id @default(cuid())
+  countryId        String
+  caseName         String                @db.VarChar(300)
+  courtName        String                @db.VarChar(200)
+  courtLevel       String                @db.VarChar(60) // SUPREME, APPELLATE, HIGH, MAGISTRATE, TRIBUNAL
+  decisionDate     DateTime?
+  bindingStatus    String                @default("UNVERIFIED") // BINDING, PERSUASIVE, OVERRULED, UNVERIFIED
+  factsSummary     String?
+  issuesSummary    String?
+  holdingSummary   String?
+  principles       String[]              @default([])
+  fullTextExcerpt  String?
+  isTestData       Boolean               @default(false)
+  status           String                @default("SUBMITTED")
+  createdAt        DateTime              @default(now())
+  updatedAt        DateTime              @updatedAt
+
+  country          Country               @relation(fields: [countryId], references: [id])
+  citations        CourtCaseCitation[]
+  sourceLinks      LegalSourceCaseLink[]
+
+  @@index([countryId, status])
+  @@map("court_cases")
+}
+
+model CourtCaseCitation {
+  id           String    @id @default(cuid())
+  courtCaseId  String
+  citationText String    @db.VarChar(180)
+  reporter     String?   @db.VarChar(80)
+  year         Int?
+  isPrimary    Boolean   @default(false)
+
+  courtCase    CourtCase @relation(fields: [courtCaseId], references: [id], onDelete: Cascade)
+
+  @@map("court_case_citations")
+}
+
+model LegalSourceCaseLink {
+  id             String      @id @default(cuid())
+  legalSourceId  String
+  courtCaseId    String
+  treatmentType  String      @db.VarChar(40) // INTERPRETED, APPLIED, DISTINGUISHED, STRUCK_DOWN
+  sectionRef     String?     @db.VarChar(64)
+  notes          String?
+
+  legalSource    LegalSource @relation(fields: [legalSourceId], references: [id], onDelete: Cascade)
+  courtCase      CourtCase   @relation(fields: [courtCaseId], references: [id], onDelete: Cascade)
+
+  @@unique([legalSourceId, courtCaseId])
+  @@map("legal_source_case_links")
+}
+
+model LegalResearchSession {
+  id            String   @id @default(cuid())
+  userId        String
+  countryId     String?
+  title         String   @db.VarChar(200)
+  queryText     String
+  researchNotes String?
+  savedSources  Json?
+  savedCases    Json?
+  outlineJson   Json?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("legal_research_sessions")
+}
+
+// ============================================================================
+// 4. CITIZEN CASES, DOCUMENTS, CONSENTS, RECOVERY & TRAFFIC MODULE
+// ============================================================================
+
+model ClientCase {
+  id                   String                  @id @default(cuid())
+  caseReference        String                  @unique @db.VarChar(40) // e.g., JL-NG-2026-000001
+  clientId             String
+  countryId            String
+  divisionId           String?
+  jurisdictionLabel    String?                 @db.VarChar(160)
+  incidentDate         DateTime?
+  incidentLocation     String?                 @db.VarChar(250)
+  caseType             String                  @db.VarChar(80) // RIGHTS_VIOLATION, TRAFFIC_FRSC, POLICE_DETENTION, FAMILY, PROPERTY, LABOUR, CRIMINAL, GENERAL
+  title                String                  @db.VarChar(220)
+  summary              String
+  preferredLanguage    String                  @default("en") @db.VarChar(16)
+  safeContactPref      String                  @default("IN_APP")
+  urgencyLevel         String                  @default("STANDARD") // LOW, STANDARD, HIGH, EMERGENCY
+  isSeriousCase        Boolean                 @default(false)
+  requiresHumanReview  Boolean                 @default(false)
+  humanReviewedById    String?
+  humanReviewedAt      DateTime?
+  status               String                  @default("NEW")
+  closureReason        String?
+  isTestRecord         Boolean                 @default(false)
+  recoveryCodeHash     String?                 @db.VarChar(255)
+  createdAt            DateTime                @default(now())
+  updatedAt            DateTime                @updatedAt
+
+  client               User                    @relation("CaseClient", fields: [clientId], references: [id])
+  country              Country                 @relation(fields: [countryId], references: [id])
+  division             AdministrativeDivision? @relation(fields: [divisionId], references: [id])
+  participants         CaseParticipant[]
+  events               CaseEvent[]
+  summaries            CaseSummary[]
+  documents            CaseDocument[]
+  consents             CaseConsent[]
+  accessLogs           CaseAccessLog[]
+  referrals            LawyerReferral[]
+  messages             Message[]
+  safeguardingRecords  SafeguardingRecord[]
+  supportTickets       SupportTicket[]
+  trafficIncidents     TrafficIncident[]
+  recoveryChallenges   CaseRecoveryChallenge[]
+
+  @@index([countryId, divisionId, status])
+  @@index([clientId])
+  @@index([urgencyLevel, status])
+  @@map("client_cases")
+}
+
+model CaseParticipant {
+  id              String     @id @default(cuid())
+  caseId          String
+  userId          String
+  participantRole String     @db.VarChar(40) // CLIENT, ASSIGNED_LAWYER, CASE_OFFICER, SUPPORT_OFFICER, SAFEGUARDING_OFFICER
+  grantedById     String?
+  active          Boolean    @default(true)
+  createdAt       DateTime   @default(now())
+
+  clientCase      ClientCase @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  user            User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([caseId, userId, participantRole])
+  @@map("case_participants")
+}
+
+model CaseEvent {
+  id          String     @id @default(cuid())
+  caseId      String
+  actorId     String?
+  eventType   String     @db.VarChar(60)
+  description String
+  metadata    Json?
+  createdAt   DateTime   @default(now())
+
+  clientCase  ClientCase @relation(fields: [caseId], references: [id], onDelete: Cascade)
+
+  @@index([caseId, createdAt])
+  @@map("case_events")
+}
+
+model CaseSummary {
+  id                  String     @id @default(cuid())
+  caseId              String
+  generatedBy         String     @db.VarChar(32) // AI, HUMAN_OFFICER, LAWYER
+  providerStatus      String?    @db.VarChar(40)
+  summaryText         String
+  sourceVersionsUsed  Json?
+  structuredPayload   Json?
+  createdAt           DateTime   @default(now())
+
+  clientCase          ClientCase @relation(fields: [caseId], references: [id], onDelete: Cascade)
+
+  @@index([caseId])
+  @@map("case_summaries")
+}
+
+model CaseDocument {
+  id                String     @id @default(cuid())
+  caseId            String
+  uploadedById      String
+  originalFileName  String     @db.VarChar(255)
+  mimeType          String     @db.VarChar(120)
+  sizeBytes         Int
+  storageKey        String     @unique
+  encryptionIv      String     @db.VarChar(64)
+  encryptionAuthTag String     @db.VarChar(64)
+  sha256Hash        String     @db.VarChar(64)
+  malwareScanStatus String     @default("LOCAL_CHECK_PASSED") // PENDING, LOCAL_CHECK_PASSED, CLEAN, QUARANTINED
+  description       String?
+  createdAt         DateTime   @default(now())
+
+  clientCase        ClientCase @relation(fields: [caseId], references: [id], onDelete: Cascade)
+
+  @@index([caseId])
+  @@map("case_documents")
+}
+
+model CaseConsent {
+  id          String     @id @default(cuid())
+  caseId      String
+  userId      String
+  consentType String     @db.VarChar(60) // LAWYER_REFERRAL_SHARING, AI_PROCESSING, TRANSLATION_STORAGE, CALL_RECORDING, DATA_RETENTION
+  granted     Boolean
+  scopeText   String
+  grantedAt   DateTime   @default(now())
+  revokedAt   DateTime?
+
+  clientCase  ClientCase @relation(fields: [caseId], references: [id], onDelete: Cascade)
+
+  @@index([caseId, consentType])
+  @@map("case_consents")
+}
+
+model CaseAccessLog {
+  id         String     @id @default(cuid())
+  caseId     String
+  userId     String
+  action     String     @db.VarChar(60) // VIEW_CASE, DOWNLOAD_DOC, UPDATE_STATUS, REFER_LAWYER, VIEW_MESSAGES
+  reason     String?
+  ipAddress  String?    @db.VarChar(64)
+  createdAt  DateTime   @default(now())
+
+  clientCase ClientCase @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  user       User       @relation(fields: [userId], references: [id])
+
+  @@index([caseId, createdAt])
+  @@index([userId, createdAt])
+  @@map("case_access_logs")
+}
+
+model CaseRecoveryChallenge {
+  id           String     @id @default(cuid())
+  caseId       String
+  newChannel   String     @db.VarChar(60)
+  newContact   String     @db.VarChar(160)
+  status       String     @default("PENDING_VERIFICATION") // PENDING_VERIFICATION, VERIFIED, REJECTED
+  verifiedById String?
+  notes        String?
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  clientCase   ClientCase @relation(fields: [caseId], references: [id], onDelete: Cascade)
+
+  @@map("case_recovery_challenges")
+}
+
+model TrafficIncident {
+  id               String     @id @default(cuid())
+  caseId           String
+  agencyName       String     @db.VarChar(120) // FRSC, Police Traffic, VIO, State Traffic Agency
+  officerDetails   String?
+  actionTaken      String     @db.VarChar(120) // STOP, FINE, IMPOUNDMENT, TOWING, ARREST, SEARCH, EXTORTION_ALLEGATION
+  allegedOffence   String?
+  noticeOrReceipt  String?
+  amountDemanded   Decimal?   @db.Decimal(14, 2)
+  amountPaid       Decimal?   @db.Decimal(14, 2)
+  currencyCode     String?    @db.VarChar(8)
+  propertyTaken    String?
+  injuryOrDetention Boolean   @default(false)
+  createdAt        DateTime   @default(now())
+
+  clientCase       ClientCase @relation(fields: [caseId], references: [id], onDelete: Cascade)
+
+  @@map("traffic_incidents")
+}
+
+// ============================================================================
+// 5. LAWYER NETWORK, VERIFICATION, REFERRALS, REVIEWS & COMPLAINTS
+// ============================================================================
+
+model Lawyer {
+  id                    String                  @id @default(cuid())
+  lawyerCode            String                  @unique @db.VarChar(32) // e.g., JL-LAW-000123
+  userId                String                  @unique
+  countryId             String
+  divisionId            String?
+  fullLegalName         String                  @db.VarChar(180)
+  profileImageUrl       String?
+  nationality           String                  @db.VarChar(80)
+  qualificationCountry  String                  @db.VarChar(80)
+  regulatorName         String                  @db.VarChar(160) // e.g. Nigerian Bar Association / Supreme Court of Nigeria
+  registrationNumber    String                  @db.VarChar(80)
+  practisingStatus      String                  @default("PENDING_VERIFICATION")
+  yearsOfExperience     Int                     @default(0)
+  practiceJurisdictions String[]                @default([])
+  localPracticeAuthorised Boolean               @default(false)
+  feeStructureNotes     String?
+  contactPreferences    Json?
+  verificationStatus    String                  @default("PENDING") // PENDING, UNDER_REVIEW, VERIFIED, REJECTED, RESTRICTED, SUSPENDED
+  referralRestricted    Boolean                 @default(false)
+  isTestRecord          Boolean                 @default(false)
+  createdAt             DateTime                @default(now())
+  updatedAt             DateTime                @updatedAt
+
+  user                  User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  country               Country                 @relation(fields: [countryId], references: [id])
+  division              AdministrativeDivision? @relation(fields: [divisionId], references: [id])
+  qualifications        LawyerQualification[]
+  licences              LawyerLicence[]
+  verifications         LawyerVerification[]
+  specialisations       LawyerSpecialisation[]
+  languages             LawyerLanguage[]
+  availability          LawyerAvailability[]
+  serviceTypes          LawyerServiceType[]
+  referrals             LawyerReferral[]
+  reviews               LawyerReview[]
+  complaints            LawyerComplaint[]
+
+  @@index([countryId, divisionId, verificationStatus])
+  @@map("lawyers")
+}
+
+model LawyerQualification {
+  id            String   @id @default(cuid())
+  lawyerId      String
+  degreeTitle   String   @db.VarChar(160)
+  institution   String   @db.VarChar(200)
+  yearAwarded   Int
+  country       String   @db.VarChar(80)
+  documentRef   String?
+
+  lawyer        Lawyer   @relation(fields: [lawyerId], references: [id], onDelete: Cascade)
+
+  @@map("lawyer_qualifications")
+}
+
+model LawyerLicence {
+  id                String    @id @default(cuid())
+  lawyerId          String
+  regulatorName     String    @db.VarChar(160)
+  licenceNumber     String    @db.VarChar(80)
+  jurisdiction      String    @db.VarChar(120)
+  validFrom         DateTime?
+  validUntil        DateTime?
+  status            String    @default("ACTIVE")
+  restrictionsNotes String?
+
+  lawyer            Lawyer    @relation(fields: [lawyerId], references: [id], onDelete: Cascade)
+
+  @@map("lawyer_licences")
+}
+
+model LawyerVerification {
+  id                       String   @id @default(cuid())
+  lawyerId                 String
+  verifierId               String
+  identityVerified         Boolean  @default(false)
+  qualificationsVerified   Boolean  @default(false)
+  registrationVerified     Boolean  @default(false)
+  practisingStatusVerified Boolean  @default(false)
+  practiceRightsVerified   Boolean  @default(false)
+  decision                 String   @db.VarChar(32) // VERIFIED, REJECTED, MORE_INFO_REQUIRED, RESTRICTED
+  notes                    String?
+  createdAt                DateTime @default(now())
+
+  lawyer                   Lawyer   @relation(fields: [lawyerId], references: [id], onDelete: Cascade)
+
+  @@index([lawyerId])
+  @@map("lawyer_verifications")
+}
+
+model LawyerSpecialisation {
+  id          String @id @default(cuid())
+  lawyerId    String
+  areaOfLaw   String @db.VarChar(100)
+
+  lawyer      Lawyer @relation(fields: [lawyerId], references: [id], onDelete: Cascade)
+
+  @@unique([lawyerId, areaOfLaw])
+  @@map("lawyer_specialisations")
+}
+
+model LawyerLanguage {
+  id           String @id @default(cuid())
+  lawyerId     String
+  languageCode String @db.VarChar(16)
+  proficiency  String @default("FLUENT")
+
+  lawyer       Lawyer @relation(fields: [lawyerId], references: [id], onDelete: Cascade)
+
+  @@unique([lawyerId, languageCode])
+  @@map("lawyer_languages")
+}
+
+model LawyerAvailability {
+  id               String  @id @default(cuid())
+  lawyerId         String
+  isAcceptingCases Boolean @default(true)
+  maxActiveCases   Int     @default(5)
+  currentLoad      Int     @default(0)
+  scheduleNotes    String?
+
+  lawyer           Lawyer  @relation(fields: [lawyerId], references: [id], onDelete: Cascade)
+
+  @@map("lawyer_availability")
+}
+
+model LawyerServiceType {
+  id          String   @id @default(cuid())
+  lawyerId    String
+  serviceType String   @db.VarChar(40) // VOLUNTEER, SPONSORED, PRIVATE, INTERNATIONAL_SPECIALIST, CROSS_BORDER, PRO_BONO_RESEARCHER
+  feeDetails  String?
+
+  lawyer      Lawyer   @relation(fields: [lawyerId], references: [id], onDelete: Cascade)
+
+  @@unique([lawyerId, serviceType])
+  @@map("lawyer_service_types")
+}
+
+model LawyerReferral {
+  id                  String             @id @default(cuid())
+  caseId              String
+  lawyerId            String
+  referredById        String?
+  matchLevel          String             @db.VarChar(32) // LOCAL, STATE, COUNTRY, INTERNATIONAL
+  serviceType         String             @db.VarChar(40)
+  clientConsentId     String?
+  conflictChecked     Boolean            @default(false)
+  feeDisclosureText   String
+  status              String             @default("PENDING_LAWYER_RESPONSE") // PENDING_LAWYER_RESPONSE, ACCEPTED, DECLINED, WITHDRAWN, COMPLETED
+  createdAt           DateTime           @default(now())
+  updatedAt           DateTime           @updatedAt
+
+  clientCase          ClientCase         @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  lawyer              Lawyer             @relation(fields: [lawyerId], references: [id])
+  responses           ReferralResponse[]
+
+  @@index([caseId, status])
+  @@index([lawyerId, status])
+  @@map("lawyer_referrals")
+}
+
+model ReferralResponse {
+  id          String         @id @default(cuid())
+  referralId  String
+  decision    String         @db.VarChar(32) // ACCEPTED, DECLINED, CONFLICT_OF_INTEREST
+  notes       String?
+  respondedAt DateTime       @default(now())
+
+  referral    LawyerReferral @relation(fields: [referralId], references: [id], onDelete: Cascade)
+
+  @@map("referral_responses")
+}
+
+model LawyerReview {
+  id                 String   @id @default(cuid())
+  lawyerId           String
+  caseId             String?
+  clientId           String
+  contactRating      Int
+  respectRating      Int
+  communicationRating Int
+  reliabilityRating  Int
+  deliveryRating     Int
+  overallRating      Int
+  comment            String?
+  isPublished        Boolean  @default(false) // Only published after moderation if applicable
+  createdAt          DateTime @default(now())
+
+  lawyer             Lawyer   @relation(fields: [lawyerId], references: [id], onDelete: Cascade)
+
+  @@index([lawyerId])
+  @@map("lawyer_reviews")
+}
+
+model LawyerComplaint {
+  id             String            @id @default(cuid())
+  lawyerId       String
+  caseId         String?
+  complainantId  String
+  category       String            @db.VarChar(80)
+  description    String
+  evidenceNotes  String?
+  lawyerResponse String?
+  status         String            @default("SUBMITTED") // SUBMITTED, AWAITING_LAWYER_RESPONSE, UNDER_INDEPENDENT_REVIEW, RESOLVED, APPEALED
+  isPublic       Boolean           @default(false) // Never publish unreviewed allegations
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+
+  lawyer         Lawyer            @relation(fields: [lawyerId], references: [id], onDelete: Cascade)
+  reviews        ComplaintReview[]
+
+  @@index([lawyerId, status])
+  @@map("lawyer_complaints")
+}
+
+model ComplaintReview {
+  id                    String          @id @default(cuid())
+  complaintId           String
+  reviewerId            String
+  finding               String          @db.VarChar(40) // UNSUBSTANTIATED, SUBSTANTIATED_WARNING, REFERRAL_RESTRICTED, ESCALATED_REGULATOR
+  restrictReferrals     Boolean         @default(false)
+  rationale             String
+  isAppealDecision      Boolean         @default(false)
+  createdAt             DateTime        @default(now())
+
+  complaint             LawyerComplaint @relation(fields: [complaintId], references: [id], onDelete: Cascade)
+
+  @@map("complaint_reviews")
+}
+
+// ============================================================================
+// 6. PROTECTED MESSAGING, AI, TWILIO CALLS, TRANSLATION, SUPPORT & AUDIT
+// ============================================================================
+
+model Message {
+  id                String              @id @default(cuid())
+  caseId            String
+  senderId          String
+  channelType       String              @default("CLIENT_SUPPORT") // CLIENT_SUPPORT, CLIENT_LAWYER, INTERNAL_NOTE
+  bodyText          String
+  originalLanguage  String              @default("en") @db.VarChar(16)
+  translatedText    String?
+  status            String              @default("SENT")
+  readAt            DateTime?
+  createdAt         DateTime            @default(now())
+
+  clientCase        ClientCase          @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  sender            User                @relation("MessageSender", fields: [senderId], references: [id])
+  attachments       MessageAttachment[]
+
+  @@index([caseId, createdAt])
+  @@map("messages")
+}
+
+model MessageAttachment {
+  id               String   @id @default(cuid())
+  messageId        String
+  originalFileName String   @db.VarChar(255)
+  mimeType         String   @db.VarChar(120)
+  sizeBytes        Int
+  storageKey       String
+  createdAt        DateTime @default(now())
+
+  message          Message  @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@map("message_attachments")
+}
+
+model AiConversation {
+  id                String      @id @default(cuid())
+  userId            String?
+  caseId            String?
+  countryId         String?
+  divisionId        String?
+  preferredLanguage String      @default("en") @db.VarChar(16)
+  mode              String      @default("CITIZEN_ASSIST") // CITIZEN_ASSIST, RIGHTS_POWERS, FRSC_TRAFFIC, LEGAL_RESEARCH
+  escalatedToHuman  Boolean     @default(false)
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+
+  user              User?       @relation(fields: [userId], references: [id])
+  messages          AiMessage[]
+
+  @@index([userId])
+  @@map("ai_conversations")
+}
+
+model AiMessage {
+  id                String         @id @default(cuid())
+  conversationId    String
+  role              String         @db.VarChar(20) // user, assistant, system
+  content           String
+  providerStatus    String?        @db.VarChar(40) // GROQ_LIVE, UNCONFIGURED_PROVIDER, FALLBACK_ERROR
+  structuredLegal   Json?
+  verifiedSourceIds String[]       @default([])
+  createdAt         DateTime       @default(now())
+
+  conversation      AiConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+  @@map("ai_messages")
+}
+
+model CallSession {
+  id                String      @id @default(cuid())
+  internalSessionId String      @unique @db.VarChar(64)
+  twilioCallSid     String      @unique @db.VarChar(80)
+  callerPhoneHash   String      @db.VarChar(128) // Minimised PII
+  countryId         String?
+  caseId            String?
+  preferredLanguage String      @default("en") @db.VarChar(16)
+  isSimulated       Boolean     @default(false)
+  recordingEnabled  Boolean     @default(false) // NEVER true by default
+  recordingConsent  Boolean     @default(false)
+  status            String      @default("INITIATED") // INITIATED, ACTIVE, ESCALATED, COMPLETED, FAILED, EXPIRED
+  contextSnapshot   Json?
+  expiresAt         DateTime
+  startedAt         DateTime    @default(now())
+  endedAt           DateTime?
+
+  events            CallEvent[]
+
+  @@index([status, expiresAt])
+  @@map("call_sessions")
+}
+
+model CallEvent {
+  id            String      @id @default(cuid())
+  callSessionId String
+  eventType     String      @db.VarChar(60)
+  payload       Json?
+  createdAt     DateTime    @default(now())
+
+  callSession   CallSession @relation(fields: [callSessionId], references: [id], onDelete: Cascade)
+
+  @@index([callSessionId, createdAt])
+  @@map("call_events")
+}
+
+model TranslationRecord {
+  id                     String   @id @default(cuid())
+  entityType             String   @db.VarChar(40) // MESSAGE, CALL_TURN, AI_QUERY
+  entityId               String   @db.VarChar(64)
+  sourceLanguage         String   @db.VarChar(16)
+  targetLanguage         String   @db.VarChar(16)
+  originalText           String
+  englishIntermediate    String?
+  translatedText         String
+  preservedEntities      Json?    // Names, dates, money, citations
+  uncertaintyFlag        Boolean  @default(false)
+  humanInterpreterNeeded Boolean  @default(false)
+  providerStatus         String   @db.VarChar(40)
+  createdAt              DateTime @default(now())
+
+  @@index([entityType, entityId])
+  @@map("translation_records")
+}
+
+model SupportTicket {
+  id           String      @id @default(cuid())
+  ticketNumber String      @unique @db.VarChar(40)
+  countryId    String?
+  caseId       String?
+  createdById  String
+  assignedToId String?
+  category     String      @db.VarChar(60) // HUMAN_ESCALATION, CASE_RECOVERY, TRANSLATION_INTERPRETER, TECHNICAL, GENERAL
+  priority     String      @default("MEDIUM") // LOW, MEDIUM, HIGH, CRITICAL
+  subject      String      @db.VarChar(200)
+  description  String
+  status       String      @default("OPEN") // OPEN, IN_PROGRESS, AWAITING_USER, RESOLVED, CLOSED
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+
+  country      Country?    @relation(fields: [countryId], references: [id])
+  clientCase   ClientCase? @relation(fields: [caseId], references: [id])
+  createdBy    User        @relation("TicketCreator", fields: [createdById], references: [id])
+  assignedTo   User?       @relation("TicketAssignee", fields: [assignedToId], references: [id])
+
+  @@index([status, priority])
+  @@map("support_tickets")
+}
+
+model SafeguardingRecord {
+  id                     String     @id @default(cuid())
+  caseId                 String
+  flaggedById            String?
+  safeguardingOfficerId  String?
+  riskCategory           String     @db.VarChar(80) // DETENTION, VIOLENCE, DOMESTIC_VIOLENCE, CHILD_ABUSE, TRAFFICKING, IMMINENT_DEADLINE, DISTRESS
+  severity               String     @default("HIGH") // MEDIUM, HIGH, CRITICAL
+  discreetContactOnly    Boolean    @default(true)
+  autoReportingBlocked   Boolean    @default(true) // Never auto-report unless legally required
+  notes                  String
+  status                 String     @default("OPEN") // OPEN, UNDER_REVIEW, MITIGATED, CLOSED
+  createdAt              DateTime   @default(now())
+  updatedAt              DateTime   @updatedAt
+
+  clientCase             ClientCase @relation(fields: [caseId], references: [id], onDelete: Cascade)
+
+  @@index([caseId, status])
+  @@map("safeguarding_records")
+}
+
+model Notification {
+  id              String    @id @default(cuid())
+  userId          String
+  title           String    @db.VarChar(180)
+  safeBody        String    // Never contains sensitive legal/PII details
+  category        String    @db.VarChar(40)
+  relatedEntityId String?   @db.VarChar(64)
+  isRead          Boolean   @default(false)
+  readAt          DateTime?
+  createdAt       DateTime  @default(now())
+
+  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, isRead])
+  @@map("notifications")
+}
+
+model AuditLog {
+  id           String   @id @default(cuid())
+  actorId      String?
+  actorRoles   String[] @default([])
+  countryId    String?
+  divisionId   String?
+  action       String   @db.VarChar(100)
+  resourceType String   @db.VarChar(60)
+  resourceId   String?  @db.VarChar(80)
+  outcome      String   @default("SUCCESS") // SUCCESS, DENIED, ERROR
+  ipAddress    String?  @db.VarChar(64)
+  metadata     Json?
+  createdAt    DateTime @default(now())
+
+  actor        User?    @relation(fields: [actorId], references: [id])
+
+  @@index([createdAt])
+  @@index([countryId, divisionId])
+  @@index([action, resourceType])
+  @@map("audit_logs")
+}
+
+model SystemSetting {
+  id          String   @id @default(cuid())
+  key         String   @unique @db.VarChar(120)
+  valueJson   Json
+  scope       String   @default("GLOBAL") // GLOBAL, COUNTRY
+  countryId   String?
+  updatedById String?
+  updatedAt   DateTime @updatedAt
+
+  @@map("system_settings")
+}
+
+model ProviderIntegration {
+  id            String    @id @default(cuid())
+  providerKey   String    @unique @db.VarChar(60) // GROQ, TWILIO_VOICE, S3_STORAGE, TRANSLATION, SPEECH
+  displayName   String    @db.VarChar(120)
+  status        String    @default("UNCONFIGURED") // CONFIGURED, UNCONFIGURED, TEST_MODE, DEGRADED
+  configSummary Json?     // Non-secret metadata only
+  lastCheckedAt DateTime?
+  updatedAt     DateTime  @updatedAt
+
+  @@map("provider_integrations")
+}
