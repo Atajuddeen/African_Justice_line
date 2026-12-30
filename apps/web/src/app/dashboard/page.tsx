@@ -24,18 +24,32 @@ import {
   ShieldAlert,
   ArrowRight,
   FileCheck2,
+  HeartHandshake,
+  Printer,
+  Wand2,
+  Building2,
+  Star,
 } from 'lucide-react';
 import { apiFetch, clearSession, getSession } from '@/lib/api';
 import { MasterAdminSettingsPanel } from '@/components/MasterAdminSettingsPanel';
+import { ChildProtectionPanel } from '@/components/ChildProtectionPanel';
+import { GuidedIntakeWizard } from '@/components/GuidedIntakeWizard';
+import { AdminManagementPanel } from '@/components/AdminManagementPanel';
+import { FeedbackAndQualityPanel } from '@/components/FeedbackAndQualityPanel';
+import { VoiceMicButton, ReadAloudButton } from '@/components/VoiceAndSafetyTools';
 
 type NavKey =
   | 'overview'
+  | 'intake'
   | 'master_apis'
   | 'master_settings'
+  | 'admin_mgmt'
   | 'cases'
+  | 'child_protection'
   | 'ai'
   | 'legal'
   | 'lawyers'
+  | 'feedback_quality'
   | 'territory'
   | 'voice'
   | 'security';
@@ -134,6 +148,7 @@ export default function DashboardPage() {
   const [simSession, setSimSession] = useState<any>(null);
   const [simUtterance, setSimUtterance] = useState('');
   const [simReply, setSimReply] = useState<any>(null);
+  const [simTranscript, setSimTranscript] = useState<Array<{ speaker: string; messageId?: string; text: string }>>([]);
   const [translateForm, setTranslateForm] = useState({
     sourceLanguage: 'ha',
     targetLanguage: 'en',
@@ -514,21 +529,54 @@ export default function DashboardPage() {
       });
       setSimSession(res);
       setSimReply(null);
+      setSimTranscript([]);
     } catch (err: any) {
       setError(err.message);
     }
   }
 
-  async function handleSimTurn(e: React.FormEvent) {
-    e.preventDefault();
-    if (!simSession?.session?.internalSessionId || !simUtterance.trim()) return;
+  async function handleSimTurn(e?: React.FormEvent, digit?: string) {
+    if (e) e.preventDefault();
+    if (!simSession?.session?.internalSessionId) return;
+    if (!digit && !simUtterance.trim()) return;
+    const spokenText = simUtterance;
     try {
       const res = await apiFetch(`/voice/simulate/${simSession.session.internalSessionId}/turn`, {
         method: 'POST',
-        body: JSON.stringify({ utterance: simUtterance }),
+        body: JSON.stringify({ utterance: spokenText, ...(digit ? { digit } : {}) }),
       });
       setSimReply(res);
+      setSimTranscript((prev) => [
+        ...prev,
+        {
+          speaker: 'CALLER',
+          messageId: res.callerMessageId,
+          text: digit ? `[Key ${digit}] ${spokenText}`.trim() : spokenText,
+        },
+        {
+          speaker: 'ASSISTANT',
+          messageId: res.assistantMessageId,
+          text: res.aiResponse?.explanation || '',
+        },
+      ]);
       setSimUtterance('');
+    } catch (err: any) {
+      setError(err.message);
+    }
+  }
+
+  async function handleDownloadCallRecord(sessionId: string) {
+    setError('');
+    try {
+      const data = await apiFetch(`/voice/sessions/${sessionId}/record`);
+      const blob = new Blob([JSON.stringify(data.record, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = data.fileName || `CallRecord_${sessionId}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setNotice(`Decrypted Call Record File downloaded (${data.fileName || sessionId}).`);
     } catch (err: any) {
       setError(err.message);
     }
@@ -648,7 +696,10 @@ export default function DashboardPage() {
   }> = [
     {
       heading: 'Workspace',
-      items: [{ key: 'overview', label: 'Dashboard Overview', icon: LayoutDashboard }],
+      items: [
+        { key: 'overview', label: 'Dashboard Overview', icon: LayoutDashboard },
+        { key: 'intake', label: 'Guided Intake Wizard', icon: Wand2 },
+      ],
     },
     ...(isMasterAdmin
       ? [
@@ -665,6 +716,7 @@ export default function DashboardPage() {
       heading: 'Legal & Case Services',
       items: [
         { key: 'cases', label: 'Cases & Messaging', icon: Briefcase, badge: cases.length || undefined },
+        { key: 'child_protection', label: 'Child Protection', icon: HeartHandshake },
         { key: 'ai', label: 'AI & Rights Powers', icon: Sparkles },
         {
           key: 'legal',
@@ -678,13 +730,21 @@ export default function DashboardPage() {
           icon: Users,
           badge: referrals.length || legalOps?.pendingLawyers?.length || undefined,
         },
+        {
+          key: 'feedback_quality',
+          label: 'Feedback, Reviews & Import',
+          icon: Star,
+        },
       ],
     },
     {
       heading: 'Operations & Security',
       items: [
         ...(isTerritoryAdmin
-          ? [{ key: 'territory' as NavKey, label: 'Territory & Hierarchy', icon: Globe2 }]
+          ? [
+              { key: 'admin_mgmt' as NavKey, label: 'Orgs, Onboarding & Users', icon: Building2 },
+              { key: 'territory' as NavKey, label: 'Territory & Hierarchy', icon: Globe2 },
+            ]
           : []),
         { key: 'voice', label: 'Voice Call Simulator', icon: PhoneCall },
         { key: 'security', label: 'Security, MFA & Audit', icon: Lock },
@@ -994,9 +1054,27 @@ export default function DashboardPage() {
             </div>
           )}
 
+          {/* ==================== GUIDED INTAKE WIZARD ==================== */}
+          {nav === 'intake' && (
+            <GuidedIntakeWizard countries={countries} onCompleted={() => loadInitial()} />
+          )}
+
           {/* ==================== MASTER ADMIN APIS & SETTINGS ==================== */}
           {nav === 'master_apis' && <MasterAdminSettingsPanel mode="apis" />}
           {nav === 'master_settings' && <MasterAdminSettingsPanel mode="settings" />}
+
+          {/* ==================== FULL ADMIN MANAGEMENT (ORGS, ONBOARDING, USERS, CSV) ==================== */}
+          {nav === 'admin_mgmt' && (
+            <AdminManagementPanel countries={countries} roles={roles} />
+          )}
+
+          {/* ==================== FEEDBACK, REVIEWS, COMPLAINTS & STATUTE IMPORTER ==================== */}
+          {nav === 'feedback_quality' && <FeedbackAndQualityPanel countries={countries} />}
+
+          {/* ==================== CHILD PROTECTION & SAFE REFERRAL ==================== */}
+          {nav === 'child_protection' && (
+            <ChildProtectionPanel countries={countries} roles={roles} />
+          )}
 
           {/* ==================== CASES & MESSAGING ==================== */}
           {nav === 'cases' && (
@@ -1103,6 +1181,12 @@ export default function DashboardPage() {
                         >
                           <ShieldAlert className="h-3.5 w-3.5" /> Escalate to Human
                         </button>
+                        <button
+                          onClick={() => window.print()}
+                          className="inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                        >
+                          <Printer className="h-3.5 w-3.5" /> Print Summary
+                        </button>
                       </div>
                     </div>
 
@@ -1202,20 +1286,31 @@ export default function DashboardPage() {
                     placeholder="Ask a legal question (e.g., What are my rights during a police arrest or FRSC traffic stop in Katsina State?)..."
                     className="w-full rounded-xl border border-slate-300 p-3 text-xs"
                   />
-                  <button
-                    type="submit"
-                    className="rounded-xl bg-brand-700 px-4 py-2.5 text-xs font-semibold text-white hover:bg-brand-800"
-                  >
-                    Ask Grounded Assistant
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="submit"
+                      className="rounded-xl bg-brand-700 px-4 py-2.5 text-xs font-semibold text-white hover:bg-brand-800"
+                    >
+                      Ask Grounded Assistant
+                    </button>
+                    <VoiceMicButton
+                      label="Speak Question"
+                      onTranscript={(spoken) =>
+                        setAiPrompt((prev) => (prev ? `${prev} ${spoken}` : spoken))
+                      }
+                    />
+                  </div>
                 </form>
                 {aiResult && (
                   <div className="mt-4 space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs">
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-bold text-slate-900">Status: {aiResult.providerStatus}</span>
-                      <span className="rounded-full bg-amber-100 px-2.5 py-0.5 font-bold text-amber-900">
-                        Urgency: {aiResult.urgencyAssessment}
-                      </span>
+                      <div className="flex items-center gap-2">
+                        <ReadAloudButton text={aiResult.explanation} label="Listen" />
+                        <span className="rounded-full bg-amber-100 px-2.5 py-0.5 font-bold text-amber-900">
+                          Urgency: {aiResult.urgencyAssessment}
+                        </span>
+                      </div>
                     </div>
                     <p className="leading-relaxed text-slate-700">{aiResult.explanation}</p>
                     <p className="text-[11px] text-amber-800">
@@ -1713,61 +1808,163 @@ export default function DashboardPage() {
 
           {/* ==================== VOICE CALL SIMULATOR ==================== */}
           {nav === 'voice' && (
-            <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-              <h2 className="text-sm font-bold text-slate-900">
-                Local Telephone Call Simulator (Test Mode — Not a Real Twilio Call)
-              </h2>
-              <p className="mt-1 text-xs text-slate-600">
-                Test isolated call sessions locally without paid Twilio credentials. Call recording is
-                strictly OFF by default. Configure live Twilio keys in Master Admin → API Keys &amp;
-                Integrations when ready.
-              </p>
-
-              {!simSession ? (
-                <button
-                  onClick={handleStartSimCall}
-                  className="mt-4 rounded-xl bg-brand-700 px-4 py-2.5 text-xs font-semibold text-white hover:bg-brand-800"
-                >
-                  Start Isolated Simulated Call
-                </button>
-              ) : (
-                <div className="mt-4 space-y-3">
-                  <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-900">
-                    <strong>{simSession.simulationNotice}</strong>
-                    <div className="mt-1">
-                      Session ID: <code>{simSession.session.internalSessionId}</code> · Recording:{' '}
-                      <strong>OFF (Default)</strong>
-                    </div>
-                  </div>
-                  <form onSubmit={handleSimTurn} className="flex gap-2">
-                    <input
-                      value={simUtterance}
-                      onChange={(e) => setSimUtterance(e.target.value)}
-                      placeholder="Type caller utterance..."
-                      className="flex-1 rounded-xl border border-slate-300 px-3.5 py-2 text-xs"
-                    />
-                    <button
-                      type="submit"
-                      className="rounded-xl bg-brand-700 px-4 py-2 text-xs font-semibold text-white"
-                    >
-                      Send Turn
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleEndSimCall}
-                      className="rounded-xl border border-red-300 px-3.5 py-2 text-xs font-semibold text-red-700"
-                    >
-                      End Call
-                    </button>
-                  </form>
-                  {simReply && (
-                    <div className="rounded-xl bg-slate-50 p-4 text-xs">
-                      <div className="font-bold">Response ({simReply.aiResponse.providerStatus}):</div>
-                      <p className="mt-1">{simReply.aiResponse.explanation}</p>
-                    </div>
-                  )}
+            <div className="space-y-5">
+              <div className="rounded-2xl border border-brand-200 bg-brand-50 p-5 text-xs text-brand-950">
+                <div className="text-sm font-bold text-brand-900">
+                  Multi-Region Phone-First Helpline (No Internet Needed for Callers)
                 </div>
-              )}
+                <p className="mt-1">
+                  Configure your real regional dial-in numbers in{' '}
+                  <strong>Master Admin → API Keys &amp; Integrations</strong> using{' '}
+                  <strong>Africa&apos;s Talking Voice (+234 Nigeria / +233 Ghana / +254 Kenya)</strong>{' '}
+                  or <strong>Twilio Programmable Voice</strong>. Point your telecom provider webhook to:
+                </p>
+                <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                  <div className="rounded-lg bg-white p-2.5 font-mono text-[11px]">
+                    <strong>Twilio Inbound:</strong> /api/v1/voice/twilio/webhook
+                  </div>
+                  <div className="rounded-lg bg-white p-2.5 font-mono text-[11px]">
+                    <strong>Africa&apos;s Talking:</strong> /api/v1/voice/africastalking/webhook
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+                <h2 className="text-sm font-bold text-slate-900">
+                  Interactive Telephone Keypad &amp; Voice Simulator (Test Mode)
+                </h2>
+                <p className="mt-1 text-xs text-slate-600">
+                  Mirrors the exact zero-internet telephone experience: dial in, press keypad keys
+                  (1 English, 2 Hausa, 3 Yoruba, 4 Igbo, 5 French, 8 Open Phone-Only Case, 9 Child
+                  Protection, 0 Human Officer), or speak your question. Recording is strictly OFF by default.
+                </p>
+
+                {!simSession ? (
+                  <button
+                    onClick={handleStartSimCall}
+                    className="mt-4 rounded-xl bg-brand-700 px-5 py-2.5 text-xs font-semibold text-white hover:bg-brand-800"
+                  >
+                    Dial Helpline (Start Simulated Call)
+                  </button>
+                ) : (
+                  <div className="mt-4 space-y-4">
+                    <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-900">
+                      <strong>{simSession.simulationNotice}</strong>
+                      <div className="mt-1">
+                        Session ID: <code>{simSession.session.internalSessionId}</code> · Recording:{' '}
+                        <strong>OFF (Default)</strong>
+                      </div>
+                      {simSession.spokenGreeting && (
+                        <div className="mt-2 flex items-center justify-between gap-2 rounded-lg bg-white p-2.5 text-slate-800">
+                          <span>{simSession.spokenGreeting}</span>
+                          <ReadAloudButton text={simSession.spokenGreeting} label="Hear IVR" />
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Telephone Keypad */}
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 text-xs">
+                      {[
+                        { d: '1', lbl: '1 · English' },
+                        { d: '2', lbl: '2 · Hausa' },
+                        { d: '3', lbl: '3 · Yoruba' },
+                        { d: '4', lbl: '4 · Igbo' },
+                        { d: '5', lbl: '5 · French' },
+                        { d: '8', lbl: '8 · Open Phone Case' },
+                        { d: '9', lbl: '9 · Child Protection' },
+                        { d: '0', lbl: '0 · Human Officer' },
+                      ].map((k) => (
+                        <button
+                          key={k.d}
+                          type="button"
+                          onClick={() => handleSimTurn(undefined, k.d)}
+                          className={`rounded-xl border px-3 py-2 font-bold transition ${
+                            k.d === '9' || k.d === '0'
+                              ? 'border-red-300 bg-red-50 text-red-800 hover:bg-red-100'
+                              : 'border-slate-300 bg-slate-50 text-slate-800 hover:bg-brand-50'
+                          }`}
+                        >
+                          {k.lbl}
+                        </button>
+                      ))}
+                    </div>
+
+                    <form onSubmit={(e) => handleSimTurn(e)} className="flex flex-wrap gap-2">
+                      <input
+                        value={simUtterance}
+                        onChange={(e) => setSimUtterance(e.target.value)}
+                        placeholder="Type or speak caller question..."
+                        className="min-w-[200px] flex-1 rounded-xl border border-slate-300 px-3.5 py-2 text-xs"
+                      />
+                      <VoiceMicButton
+                        label="Speak"
+                        onTranscript={(spoken) =>
+                          setSimUtterance((prev) => (prev ? `${prev} ${spoken}` : spoken))
+                        }
+                      />
+                      <button
+                        type="submit"
+                        className="rounded-xl bg-brand-700 px-4 py-2 text-xs font-semibold text-white"
+                      >
+                        Send Turn
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleEndSimCall}
+                        className="rounded-xl border border-red-300 px-3.5 py-2 text-xs font-semibold text-red-700"
+                      >
+                        Hang Up
+                      </button>
+                    </form>
+
+                    {simReply && (
+                      <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
+                          <div className="space-x-2">
+                            <span className="font-bold text-slate-900">
+                              Caller ID: <code>{simReply.callerIdCode || 'N/A'}</code>
+                            </span>
+                            {simReply.caseReference && (
+                              <span className="font-bold text-brand-700">
+                                Case: <code>{simReply.caseReference}</code>
+                              </span>
+                            )}
+                            <span className="text-slate-500">({simReply.aiResponse.providerStatus})</span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <ReadAloudButton text={simReply.aiResponse.explanation} label="Listen" />
+                            <button
+                              type="button"
+                              onClick={() => handleDownloadCallRecord(simSession.session.internalSessionId)}
+                              className="rounded-lg bg-slate-900 px-3 py-1.5 text-[11px] font-semibold text-white"
+                            >
+                              Download Call Record File
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Real Multi-Turn Conversation Transcript with Message IDs */}
+                        <div className="max-h-60 space-y-2 overflow-y-auto">
+                          {simTranscript.map((t, idx) => (
+                            <div
+                              key={idx}
+                              className={`rounded-lg p-2.5 ${
+                                t.speaker === 'CALLER' ? 'bg-brand-50 text-brand-950' : 'bg-white text-slate-800 shadow-sm'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between text-[10px] font-bold text-slate-500">
+                                <span>{t.speaker}</span>
+                                {t.messageId && <code>Msg ID: {t.messageId}</code>}
+                              </div>
+                              <p className="mt-1">{t.text}</p>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           )}
 

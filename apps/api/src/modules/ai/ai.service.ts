@@ -4,9 +4,29 @@ import { AuthUserContext, LegalSourceStatus } from '@justiceline/contracts';
 import { PrismaService } from '../../common/prisma.service';
 import { AuditService } from '../../common/audit.service';
 import { SettingsService } from '../settings/settings.service';
+import {
+  computeCitationGroundingScore,
+  redactOutboundPii,
+} from '../../common/privacy-redactor.util';
 
 export interface StructuredLegalResponse {
-  providerStatus: 'GROQ_LIVE' | 'UNCONFIGURED_PROVIDER' | 'PROVIDER_ERROR';
+  providerStatus:
+    | 'GROQ_LIVE'
+    | 'GEMINI_LIVE'
+    | 'OPENAI_LIVE'
+    | 'ANTHROPIC_LIVE'
+    | 'UNCONFIGURED_PROVIDER'
+    | 'PROVIDER_ERROR';
+  providerUsed: string | null;
+  failoverAttempts: Array<{ provider: string; status: string }>;
+  privacyProtection: {
+    outboundPiiRedactedCount: number;
+    redactedTypes: string[];
+  };
+  citationVerification: {
+    groundingScorePct: number;
+    status: 'VERIFIED_GROUNDED' | 'PARTIAL_UNVERIFIED_TEST' | 'UNGROUNDED_HUMAN_REQUIRED';
+  };
   disclaimer: string;
   jurisdiction: string;
   applicableDate: string;
@@ -25,6 +45,16 @@ export interface StructuredLegalResponse {
   nextSteps: string[];
   humanReviewRecommended: boolean;
   urgencyAssessment: 'LOW' | 'STANDARD' | 'HIGH' | 'EMERGENCY';
+}
+
+interface AiProviderCandidate {
+  key: 'GROQ' | 'GEMINI_AI' | 'OPENAI_AI' | 'ANTHROPIC_AI';
+  liveLabel: 'GROQ_LIVE' | 'GEMINI_LIVE' | 'OPENAI_LIVE' | 'ANTHROPIC_LIVE';
+  priority: number;
+  apiKey: string;
+  model: string;
+  timeoutMs: number;
+  temperature: number;
 }
 
 const URGENCY_KEYWORDS = [
@@ -53,27 +83,234 @@ export class AiOrchestrationService {
     private readonly settings: SettingsService,
   ) {}
 
-  private async resolveGroqConfig() {
+  /**
+   * Resolves ALL enabled + configured AI providers ordered by Master Admin failover priority:
+   * Groq -> Google Gemini -> OpenAI -> Anthropic (fully configurable in Master Admin).
+   */
+  private async resolveOrderedAiProviders(): Promise<AiProviderCandidate[]> {
     const cfg = loadAppConfig();
-    const db = await this.settings.getDecryptedProviderConfig('GROQ');
-    const enabled = db ? db.enabled !== false : true;
-    const apiKey = enabled ? (db?.apiKey || cfg.groq.apiKey) : null;
-    const model = db?.model || cfg.groq.model;
-    const timeoutMs = Number(db?.timeoutMs || cfg.groq.timeoutMs);
-    const temperature = db?.temperature !== undefined ? Number(db.temperature) : 0.1;
-    return { apiKey, model, timeoutMs, temperature, configured: Boolean(apiKey) };
+    const [groqDb, geminiDb, openaiDb, anthropicDb] = await Promise.all([
+      this.settings.getDecryptedProviderConfig('GROQ'),
+      this.settings.getDecryptedProviderConfig('GEMINI_AI'),
+      this.settings.getDecryptedProviderConfig('OPENAI_AI'),
+      this.settings.getDecryptedProviderConfig('ANTHROPIC_AI'),
+    ]);
+
+    const list: AiProviderCandidate[] = [];
+
+    const groqEnabled = groqDb ? groqDb.enabled !== false : true;
+    const groqKey = groqEnabled ? groqDb?.apiKey || cfg.groq.apiKey : null;
+    if (groqKey) {
+      list.push({
+        key: 'GROQ',
+        liveLabel: 'GROQ_LIVE',
+        priority: Number(groqDb?.priority || 1),
+        apiKey: groqKey,
+        model: groqDb?.model || cfg.groq.model,
+        timeoutMs: Number(groqDb?.timeoutMs || cfg.groq.timeoutMs),
+        temperature: groqDb?.temperature !== undefined ? Number(groqDb.temperature) : 0.1,
+      });
+    }
+
+    if (geminiDb && geminiDb.enabled !== false && geminiDb.apiKey) {
+      list.push({
+        key: 'GEMINI_AI',
+        liveLabel: 'GEMINI_LIVE',
+        priority: Number(geminiDb.priority || 2),
+        apiKey: geminiDb.apiKey,
+        model: geminiDb.model || 'gemini-2.5-flash',
+        timeoutMs: Number(geminiDb.timeoutMs || 20000),
+        temperature: 0.1,
+      });
+    }
+
+    if (openaiDb && openaiDb.enabled !== false && openaiDb.apiKey) {
+      list.push({
+        key: 'OPENAI_AI',
+        liveLabel: 'OPENAI_LIVE',
+        priority: Number(openaiDb.priority || 3),
+        apiKey: openaiDb.apiKey,
+        model: openaiDb.model || 'gpt-4o-mini',
+        timeoutMs: Number(openaiDb.timeoutMs || 20000),
+        temperature: 0.1,
+      });
+    }
+
+    if (anthropicDb && anthropicDb.enabled !== false && anthropicDb.apiKey) {
+      list.push({
+        key: 'ANTHROPIC_AI',
+        liveLabel: 'ANTHROPIC_LIVE',
+        priority: Number(anthropicDb.priority || 4),
+        apiKey: anthropicDb.apiKey,
+        model: anthropicDb.model || 'claude-3-5-sonnet-latest',
+        timeoutMs: Number(anthropicDb.timeoutMs || 20000),
+        temperature: 0.1,
+      });
+    }
+
+    return list.sort((a, b) => a.priority - b.priority);
+  }
+
+  private async callSingleProvider(
+    cand: AiProviderCandidate,
+    systemPrompt: string,
+    userPrompt: string,
+    history: Array<{ role: 'user' | 'assistant'; content: string }> = [],
+  ): Promise<string> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), cand.timeoutMs);
+    const trimmedHistory = history.slice(-8);
+    try {
+      if (cand.key === 'GROQ' || cand.key === 'OPENAI_AI') {
+        const endpoint =
+          cand.key === 'GROQ'
+            ? 'https://api.groq.com/openai/v1/chat/completions'
+            : 'https://api.openai.com/v1/chat/completions';
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${cand.apiKey}`,
+          },
+          body: JSON.stringify({
+            model: cand.model,
+            temperature: cand.temperature,
+            messages: [
+              { role: 'system', content: systemPrompt },
+              ...trimmedHistory,
+              { role: 'user', content: userPrompt },
+            ],
+          }),
+          signal: controller.signal,
+        });
+        if (!res.ok) throw new Error(`HTTP_${res.status}`);
+        const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+        const text = data.choices?.[0]?.message?.content?.trim();
+        if (!text) throw new Error('EMPTY_RESPONSE');
+        return text;
+      }
+
+      if (cand.key === 'GEMINI_AI') {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cand.model)}:generateContent?key=${encodeURIComponent(cand.apiKey)}`;
+        const contents = [
+          ...trimmedHistory.map((m) => ({
+            role: m.role === 'assistant' ? 'model' : 'user',
+            parts: [{ text: m.content }],
+          })),
+          { role: 'user', parts: [{ text: userPrompt }] },
+        ];
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: systemPrompt }] },
+            contents,
+            generationConfig: { temperature: cand.temperature },
+          }),
+          signal: controller.signal,
+        });
+        if (!res.ok) throw new Error(`HTTP_${res.status}`);
+        const data = (await res.json()) as {
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        };
+        const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+        if (!text) throw new Error('EMPTY_RESPONSE');
+        return text;
+      }
+
+      // ANTHROPIC_AI
+      const res = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': cand.apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model: cand.model,
+          max_tokens: 1024,
+          temperature: cand.temperature,
+          system: systemPrompt,
+          messages: [...trimmedHistory, { role: 'user', content: userPrompt }],
+        }),
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error(`HTTP_${res.status}`);
+      const data = (await res.json()) as { content?: Array<{ text?: string }> };
+      const text = data.content?.[0]?.text?.trim();
+      if (!text) throw new Error('EMPTY_RESPONSE');
+      return text;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Executes an AI completion with automatic priority failover across all configured providers.
+   */
+  private async executeWithAiFailover(
+    systemPrompt: string,
+    userPrompt: string,
+    history: Array<{ role: 'user' | 'assistant'; content: string }> = [],
+  ): Promise<{
+    providerStatus: StructuredLegalResponse['providerStatus'];
+    providerUsed: string | null;
+    content: string | null;
+    attempts: Array<{ provider: string; status: string }>;
+  }> {
+    const candidates = await this.resolveOrderedAiProviders();
+    if (candidates.length === 0) {
+      return {
+        providerStatus: 'UNCONFIGURED_PROVIDER',
+        providerUsed: null,
+        content: null,
+        attempts: [],
+      };
+    }
+
+    const attempts: Array<{ provider: string; status: string }> = [];
+    for (const cand of candidates) {
+      try {
+        const content = await this.callSingleProvider(cand, systemPrompt, userPrompt, history);
+        attempts.push({ provider: cand.key, status: 'SUCCESS' });
+        return {
+          providerStatus: cand.liveLabel,
+          providerUsed: cand.key,
+          content,
+          attempts,
+        };
+      } catch (err: any) {
+        attempts.push({
+          provider: cand.key,
+          status: `FAILED_FAILOVER (${err?.message || 'error'})`,
+        });
+      }
+    }
+
+    return {
+      providerStatus: 'PROVIDER_ERROR',
+      providerUsed: null,
+      content: null,
+      attempts,
+    };
   }
 
   async getProviderStatus() {
-    const groq = await this.resolveGroqConfig();
+    const ordered = await this.resolveOrderedAiProviders();
     return {
-      provider: 'GROQ',
-      configured: groq.configured,
-      model: groq.model,
-      status: groq.configured ? 'CONFIGURED' : 'UNCONFIGURED',
-      note: groq.configured
-        ? 'Groq API key active (configured via Master Admin or .env). Live reasoning enabled with verified-source grounding.'
-        : 'GROQ_API_KEY is not configured. Configure it in Master Admin -> Master Settings & APIs or .env. AI completions are explicitly marked UNCONFIGURED_PROVIDER and never fabricated.',
+      failoverChain: ordered.map((p) => ({
+        provider: p.key,
+        priority: p.priority,
+        model: p.model,
+        status: 'CONFIGURED',
+      })),
+      configuredCount: ordered.length,
+      primaryProvider: ordered[0]?.key || null,
+      status: ordered.length > 0 ? 'CONFIGURED' : 'UNCONFIGURED',
+      note:
+        ordered.length > 0
+          ? `Multi-AI failover active (${ordered.map((p) => p.key).join(' -> ')}). If one provider fails or hits quota, the next takes over automatically.`
+          : 'No AI provider key is configured yet. Add Groq, Google Gemini, OpenAI, or Anthropic in Master Admin -> API Keys & Integrations.',
     };
   }
 
@@ -121,10 +358,7 @@ export class AiOrchestrationService {
           : {}),
       },
       include: {
-        versions: {
-          where: { isCurrent: true },
-          include: { sections: true },
-        },
+        versions: { where: { isCurrent: true }, include: { sections: true } },
       },
       take: 5,
     });
@@ -150,9 +384,9 @@ export class AiOrchestrationService {
       preferredLanguage?: string;
       mode?: 'CITIZEN_ASSIST' | 'RIGHTS_POWERS' | 'FRSC_TRAFFIC' | 'LEGAL_RESEARCH';
       caseId?: string;
+      conversationHistory?: Array<{ role: 'user' | 'assistant'; content: string }>;
     },
   ): Promise<StructuredLegalResponse & { conversationId: string }> {
-    const groq = await this.resolveGroqConfig();
     const jurisdiction = dto.jurisdictionLabel || 'Nigeria (confirm state/local jurisdiction)';
     const applicableDate = dto.incidentDate || new Date().toISOString().slice(0, 10);
     const urgency = this.assessUrgency(dto.prompt);
@@ -161,78 +395,52 @@ export class AiOrchestrationService {
       (s) => s.status === LegalSourceStatus.PUBLISHED_VERIFIED,
     );
 
-    let providerStatus: StructuredLegalResponse['providerStatus'] = 'UNCONFIGURED_PROVIDER';
-    let explanation = '';
+    const systemPrompt = [
+      'You are the JusticeLine Africa legal information assistant. You are NOT a licensed lawyer and cannot represent users.',
+      'NEVER invent laws, case citations, judges, courts, or penalty amounts.',
+      'NEVER investigate child abuse allegations, determine guilt, confront alleged perpetrators, or make final safeguarding decisions.',
+      'Only cite legal provisions present in the provided retrieved sources; if none are verified official law, explicitly disclose that limitation.',
+      'Never encourage obstruction or confrontation with public officers. Give calm, lawful, safety-first guidance.',
+    ].join(' ');
 
-    if (groq.configured && groq.apiKey) {
-      try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), groq.timeoutMs);
+    const sourceContext =
+      verifiedSources.length > 0
+        ? verifiedSources
+            .map((s) => `[${s.status}] ${s.title} (${s.citation || 'no citation'}): ${s.matchedSections.join(' | ')}`)
+            .join('\n')
+        : 'NO VERIFIED LEGAL SOURCES RETRIEVED FOR THIS QUERY.';
 
-        const systemPrompt = [
-          'You are the JusticeLine Africa legal information assistant. You are NOT a licensed lawyer and cannot represent users.',
-          'NEVER invent laws, case citations, judges, courts, or penalty amounts.',
-          'Only cite legal provisions present in the provided retrieved sources; if none are verified official law, explicitly disclose that limitation.',
-          'Never encourage obstruction or confrontation with public officers. Give calm, lawful, safety-first guidance.',
-        ].join(' ');
+    const pii = redactOutboundPii(dto.prompt);
+    const citationCheck = computeCitationGroundingScore(verifiedSources);
+    const userPrompt = `Jurisdiction: ${jurisdiction}\nIncident Date: ${applicableDate}\nMode: ${dto.mode || 'CITIZEN_ASSIST'}\nRetrieved Database Records:\n${sourceContext}\n\nUser Question (PII automatically redacted):\n${pii.redactedText}`;
 
-        const sourceContext =
-          verifiedSources.length > 0
-            ? verifiedSources
-                .map((s) => `[${s.status}] ${s.title} (${s.citation || 'no citation'}): ${s.matchedSections.join(' | ')}`)
-                .join('\n')
-            : 'NO VERIFIED LEGAL SOURCES RETRIEVED FOR THIS QUERY.';
+    const aiRun = await this.executeWithAiFailover(
+      systemPrompt,
+      userPrompt,
+      dto.conversationHistory || [],
+    );
 
-        const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${groq.apiKey}`,
-          },
-          body: JSON.stringify({
-            model: groq.model,
-            temperature: groq.temperature,
-            messages: [
-              { role: 'system', content: systemPrompt },
-              {
-                role: 'user',
-                content: `Jurisdiction: ${jurisdiction}\nIncident Date: ${applicableDate}\nMode: ${dto.mode || 'CITIZEN_ASSIST'}\nRetrieved Database Records:\n${sourceContext}\n\nUser Question (minimised PII):\n${dto.prompt}`,
-              },
-            ],
-          }),
-          signal: controller.signal,
-        });
-        clearTimeout(timer);
-
-        if (res.ok) {
-          const data = (await res.json()) as {
-            choices?: Array<{ message?: { content?: string } }>;
-          };
-          const content = data.choices?.[0]?.message?.content?.trim();
-          if (content) {
-            providerStatus = 'GROQ_LIVE';
-            explanation = content;
-          } else {
-            providerStatus = 'PROVIDER_ERROR';
-            explanation = 'Groq returned an empty response. Please consult a human legal officer.';
-          }
-        } else {
-          providerStatus = 'PROVIDER_ERROR';
-          explanation = `Groq provider returned HTTP ${res.status}. Local database search results are shown below without AI generation.`;
-        }
-      } catch {
-        providerStatus = 'PROVIDER_ERROR';
-        explanation =
-          'Groq provider request timed out or failed. Local verified-source search results are returned without AI generation.';
-      }
-    } else {
-      providerStatus = 'UNCONFIGURED_PROVIDER';
+    let explanation = aiRun.content || '';
+    if (aiRun.providerStatus === 'UNCONFIGURED_PROVIDER') {
       explanation =
-        'Groq AI provider is currently UNCONFIGURED (GROQ_API_KEY is not set in .env). No AI completion was generated or simulated. Relevant records from the local JusticeLine legal database are listed in verifiedSources below.';
+        'No AI provider (Groq, Google Gemini, OpenAI, or Anthropic) is currently configured. Add at least one API key in Master Admin -> API Keys & Integrations. Relevant local database records are listed below without AI fabrication.';
+    } else if (aiRun.providerStatus === 'PROVIDER_ERROR') {
+      explanation =
+        'All configured AI providers failed or timed out during failover. Local verified-source search results are returned safely without AI fabrication.';
     }
 
     const structured: StructuredLegalResponse = {
-      providerStatus,
+      providerStatus: aiRun.providerStatus,
+      providerUsed: aiRun.providerUsed,
+      failoverAttempts: aiRun.attempts,
+      privacyProtection: {
+        outboundPiiRedactedCount: pii.redactionCount,
+        redactedTypes: pii.redactedTypes,
+      },
+      citationVerification: {
+        groundingScorePct: citationCheck.scorePct,
+        status: citationCheck.label,
+      },
       disclaimer:
         'JusticeLine Africa AI provides legal information only and is NOT a licensed lawyer. It does not create a lawyer-client relationship.',
       jurisdiction,
@@ -293,15 +501,17 @@ export class AiOrchestrationService {
       action: 'AI_LEGAL_ASSIST_QUERIED',
       resourceType: 'AI_CONVERSATION',
       resourceId: conv.id,
-      metadata: { providerStatus, urgency, mode: dto.mode || 'CITIZEN_ASSIST' },
+      metadata: {
+        providerStatus: aiRun.providerStatus,
+        providerUsed: aiRun.providerUsed,
+        urgency,
+        mode: dto.mode || 'CITIZEN_ASSIST',
+      },
     });
 
     return { ...structured, conversationId: conv.id };
   }
 
-  /**
-   * Dedicated Citizen Rights & Government Powers 7-point structured analysis
-   */
   async analyzeInstitutionalPower(
     user: AuthUserContext | null,
     dto: {
@@ -349,10 +559,6 @@ export class AiOrchestrationService {
     };
   }
 
-  /**
-   * English-centred translation architecture using live Groq API (or configured Translation provider)
-   * with entity preservation (dates, money, JusticeLine references).
-   */
   async translateText(dto: {
     entityType: string;
     entityId: string;
@@ -360,7 +566,6 @@ export class AiOrchestrationService {
     targetLanguage: string;
     text: string;
   }) {
-    const groq = await this.resolveGroqConfig();
     const preservedEntities = {
       dates: dto.text.match(/\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}\/\d{1,2}\/\d{2,4}\b/g) ?? [],
       money: dto.text.match(/(?:NGN|₦|USD|\$|GHS)\s?[\d,]+(?:\.\d+)?/gi) ?? [],
@@ -369,64 +574,27 @@ export class AiOrchestrationService {
 
     let englishIntermediate: string | null = dto.sourceLanguage === 'en' ? dto.text : null;
     let translatedText = dto.text;
-    let providerStatus = 'UNCONFIGURED';
+    let providerStatus = 'NO_TRANSLATION_NEEDED';
     let uncertaintyFlag = false;
 
     if (dto.sourceLanguage !== dto.targetLanguage) {
-      if (groq.configured && groq.apiKey) {
+      const run = await this.executeWithAiFailover(
+        'You are a careful legal translator. Preserve all personal names, dates, monetary amounts, statutory citations, and JL-... references verbatim. Return JSON with keys "englishIntermediate" and "translatedText".',
+        `Translate from "${dto.sourceLanguage}" via English pivot to "${dto.targetLanguage}":\n${dto.text}`,
+      );
+      providerStatus = run.providerStatus;
+      if (run.content) {
         try {
-          const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${groq.apiKey}`,
-            },
-            body: JSON.stringify({
-              model: groq.model,
-              temperature: 0.1,
-              messages: [
-                {
-                  role: 'system',
-                  content:
-                    'You are a careful legal translator. Preserve all personal names, dates, monetary amounts, statutory citations, and JL-... references verbatim. Return JSON with keys "englishIntermediate" and "translatedText".',
-                },
-                {
-                  role: 'user',
-                  content: `Translate from "${dto.sourceLanguage}" via English pivot to "${dto.targetLanguage}":\n${dto.text}`,
-                },
-              ],
-            }),
-          });
-          if (res.ok) {
-            const data = (await res.json()) as {
-              choices?: Array<{ message?: { content?: string } }>;
-            };
-            const raw = data.choices?.[0]?.message?.content?.trim() || '';
-            try {
-              const parsed = JSON.parse(raw.replace(/^```json\s*|\s*```$/g, ''));
-              englishIntermediate = parsed.englishIntermediate || englishIntermediate;
-              translatedText = parsed.translatedText || raw;
-            } catch {
-              translatedText = raw || dto.text;
-            }
-            providerStatus = 'GROQ_LIVE';
-          } else {
-            providerStatus = 'PROVIDER_ERROR';
-            uncertaintyFlag = true;
-            translatedText = `[TRANSLATION_PROVIDER_ERROR HTTP ${res.status}] Original (${dto.sourceLanguage}): ${dto.text}`;
-          }
+          const parsed = JSON.parse(run.content.replace(/^```json\s*|\s*```$/g, ''));
+          englishIntermediate = parsed.englishIntermediate || englishIntermediate;
+          translatedText = parsed.translatedText || run.content;
         } catch {
-          providerStatus = 'PROVIDER_ERROR';
-          uncertaintyFlag = true;
-          translatedText = `[TRANSLATION_NETWORK_ERROR] Original (${dto.sourceLanguage}): ${dto.text}`;
+          translatedText = run.content;
         }
       } else {
-        providerStatus = 'UNCONFIGURED';
         uncertaintyFlag = true;
-        translatedText = `[TRANSLATION_PROVIDER_UNCONFIGURED: Add your Groq or Translation API key in Master Admin -> API Keys & Integrations. Original (${dto.sourceLanguage}): ${dto.text}]`;
+        translatedText = `[TRANSLATION_PROVIDER_UNCONFIGURED: Configure Groq, Gemini, OpenAI, or Anthropic in Master Admin -> API Keys & Integrations. Original (${dto.sourceLanguage}): ${dto.text}]`;
       }
-    } else {
-      providerStatus = 'NO_TRANSLATION_NEEDED';
     }
 
     const record = await this.prisma.translationRecord.create({

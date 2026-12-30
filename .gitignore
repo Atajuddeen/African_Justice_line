@@ -6,6 +6,7 @@ node_modules/
 # Builds
 dist/
 .next/
+.vercel/
 out/
 build/
 *.tsbuildinfo

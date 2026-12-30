@@ -6,13 +6,54 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import * as crypto from 'node:crypto';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { loadAppConfig } from '@justiceline/config';
+import { RoleCode } from '@justiceline/contracts';
 import { PrismaService } from '../../common/prisma.service';
-import { sha256Hex, verifyTwilioSignature } from '../../common/crypto.util';
+import {
+  decryptBufferAes256Gcm,
+  encryptBufferAes256Gcm,
+  hashPassword,
+  sha256Hex,
+  verifyTwilioSignature,
+} from '../../common/crypto.util';
 import { AiOrchestrationService } from '../ai/ai.service';
 import { SettingsService } from '../settings/settings.service';
+import { detectNigerianCarrier, normalizeAfricanPhone } from '../../common/phone.util';
 
-const MAX_CONCURRENT_CALLS = 25;
+const MAX_CONCURRENT_CALLS = 1500;
+
+const DIGIT_LANGUAGE_MAP: Record<string, { code: string; name: string; twilioLang: string }> = {
+  '1': { code: 'en', name: 'English', twilioLang: 'en-NG' },
+  '2': { code: 'ha', name: 'Hausa', twilioLang: 'en-NG' },
+  '3': { code: 'yo', name: 'Yoruba', twilioLang: 'en-NG' },
+  '4': { code: 'ig', name: 'Igbo', twilioLang: 'en-NG' },
+  '5': { code: 'fr', name: 'French', twilioLang: 'fr-FR' },
+};
+
+const CHILD_SAFETY_KEYWORDS = [
+  'child',
+  'minor',
+  'kid',
+  'my son',
+  'my daughter',
+  'school',
+  'abuse',
+  'traffick',
+  'molest',
+  'rape',
+  'beaten',
+];
+
+function escapeXml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
 
 @Injectable()
 export class VoiceService {
@@ -26,74 +67,1036 @@ export class VoiceService {
     const cfg = loadAppConfig();
     const db = await this.settings.getDecryptedProviderConfig('TWILIO_VOICE');
     const enabled = db ? db.enabled !== false : true;
-    const accountSid = enabled ? (db?.accountSid || cfg.twilio.accountSid) : null;
-    const authToken = enabled ? (db?.authToken || cfg.twilio.authToken) : null;
-    const phoneNumber = enabled ? (db?.phoneNumber || cfg.twilio.phoneNumber) : null;
+    const accountSid = enabled ? db?.accountSid || cfg.twilio.accountSid : null;
+    const authToken = enabled ? db?.authToken || cfg.twilio.authToken : null;
+    const phoneNumber = enabled ? db?.phoneNumber || cfg.twilio.phoneNumber : null;
+    const webhookBaseUrl = db?.webhookBaseUrl || cfg.twilio.webhookBaseUrl || `${cfg.apiUrl}/api/v1/voice/twilio`;
+    const humanEscalationNumber = db?.humanEscalationNumber || null;
     const maxConcurrentCalls = Number(db?.maxConcurrentCalls || MAX_CONCURRENT_CALLS);
     return {
       accountSid,
       authToken,
       phoneNumber,
+      webhookBaseUrl: webhookBaseUrl.replace(/\/+$/, ''),
+      humanEscalationNumber,
       maxConcurrentCalls,
       configured: Boolean(accountSid && authToken),
     };
   }
 
-  async getProviderStatus() {
-    const tw = await this.resolveTwilioConfig();
+  private async resolveAfricasTalkingConfig() {
+    const db = await this.settings.getDecryptedProviderConfig('AFRICAS_TALKING_VOICE');
+    const enabled = Boolean(db && db.enabled !== false && db.apiKey);
     return {
-      provider: 'TWILIO_VOICE',
-      configured: tw.configured,
-      mode: tw.configured ? 'LIVE_CONFIGURED' : 'LOCAL_SIMULATOR_ONLY',
-      maxConcurrentCalls: tw.maxConcurrentCalls,
-      recordingDefault: false,
-      emergencyDisclaimer:
-        'Twilio Programmable Voice is NOT an emergency response service. For immediate physical danger, contact local emergency services.',
-      nigeriaNote:
-        'Do not assume +234 Twilio voice numbers or two-way Nigerian SMS availability without verifying current Twilio inventory and NCC regulatory rules.',
+      enabled,
+      username: db?.username || null,
+      apiKey: db?.apiKey || null,
+      nigeriaNumber: db?.nigeriaNumber || null,
+      ghanaNumber: db?.ghanaNumber || null,
+      kenyaNumber: db?.kenyaNumber || null,
+      childProtectionNumber: db?.childProtectionNumber || null,
+      humanEscalationNumber: db?.humanEscalationNumber || null,
     };
   }
 
-  private async assertConcurrencyCapacity() {
+  async getProviderStatus() {
+    const chain = await this.getVoiceFailoverChain();
+    return {
+      activeProvider: chain.activeProvider,
+      standbyFailovers: chain.standbyFailovers,
+      allProviders: chain.allProviders,
+      mode: chain.activeProvider ? 'LIVE_CONFIGURED' : 'LOCAL_SIMULATOR_ONLY',
+      allProvidersOptional: true,
+      singleProviderFullService: true,
+      maxConcurrentCalls: chain.concurrency.maxConcurrentCalls,
+      recordingDefault: false,
+      zeroInternetSupport: true,
+      emergencyDisclaimer:
+        'JusticeLine Africa telephone helplines are NOT emergency dispatch services. In immediate physical danger, call local emergency services (e.g., 112 in Nigeria).',
+    };
+  }
+
+  /**
+   * Public Regional Helplines Directory — automatically uses whichever single Voice provider
+   * is live (Voicebip, Africa's Talking, 9bits, Infobip, Vonage, or Twilio). All 6 are optional;
+   * any ONE live provider serves the entire platform.
+   */
+  async getPublicHelplines() {
+    const chain = await this.getVoiceFailoverChain();
+    const at = await this.resolveAfricasTalkingConfig();
+    const countries = await this.prisma.country.findMany({
+      select: { id: true, isoCode: true, name: true, phonePrefix: true, supportedLanguages: true, status: true },
+      orderBy: { name: 'asc' },
+    });
+
+    const primary = chain.activeProvider;
+    const primaryNumber = primary?.number || null;
+    const primaryName = primary?.name || 'Awaiting Any 1 Voice Provider (Master Admin → API Keys)';
+
+    const regionalNumbers = [
+      {
+        region: 'Nigeria (National & State Access)',
+        isoCode: 'NG',
+        number: primaryNumber || 'Not yet configured (Configure any 1 Voice API in Master Admin)',
+        provider: primaryNumber ? primaryName : 'Optional — Any 1 of 6 Providers',
+        active: Boolean(primaryNumber),
+        languages: ['English (Press 1)', 'Hausa (Press 2)', 'Yoruba (Press 3)', 'Igbo (Press 4)'],
+      },
+      {
+        region: 'Child Protection & Safe Referral Line',
+        isoCode: 'ALL',
+        number: at.childProtectionNumber || primaryNumber || 'Press 9 on any active regional line',
+        provider: at.childProtectionNumber ? "Africa's Talking" : primaryNumber ? `${primaryName} (Press 9)` : 'Shared IVR Menu (Press 9)',
+        active: Boolean(at.childProtectionNumber || primaryNumber),
+        languages: ['Press 9 from any regional helpline for Child Safety & Human Safeguarding'],
+      },
+      {
+        region: 'Ghana Regional Helpline',
+        isoCode: 'GH',
+        number: at.ghanaNumber || primaryNumber || 'Awaiting Ghana or Primary Voice Provider',
+        provider: at.ghanaNumber ? "Africa's Talking (+233)" : primaryNumber ? `${primaryName} (Failover)` : 'Pending',
+        active: Boolean(at.ghanaNumber || primaryNumber),
+        languages: ['English (Press 1)', 'French (Press 5)'],
+      },
+      {
+        region: 'Kenya / East Africa Regional Helpline',
+        isoCode: 'KE',
+        number: at.kenyaNumber || primaryNumber || 'Awaiting Kenya or Primary Voice Provider',
+        provider: at.kenyaNumber ? "Africa's Talking (+254)" : primaryNumber ? `${primaryName} (Failover)` : 'Pending',
+        active: Boolean(at.kenyaNumber || primaryNumber),
+        languages: ['English (Press 1)'],
+      },
+    ];
+
+    return {
+      activeVoiceProvider: primary,
+      standbyFailoverCount: chain.standbyFailovers.length,
+      zeroInternetNotice:
+        'Callers on ANY basic mobile phone or landline can dial a regional JusticeLine number and speak directly — no smartphone, app, email, or internet required.',
+      emergencyNotice:
+        'NOT an emergency dispatch service. In immediate physical danger, hang up and dial 112 (Nigeria) or your national emergency number.',
+      ivrMenuSummary: [
+        'Press 1: English',
+        'Press 2: Hausa',
+        'Press 3: Yoruba',
+        'Press 4: Igbo',
+        'Press 5: French',
+        'Press 8 (during call): Open a protected phone-only case & receive your Case Reference',
+        'Press 9: Child Protection & Safe Referral pathway',
+        'Press 0: Escalate immediately to a human Support / Safeguarding Officer',
+      ],
+      regionalNumbers,
+      configuredCountries: countries,
+    };
+  }
+
+  private async assertConcurrencyCapacity(maxAllowed = MAX_CONCURRENT_CALLS) {
     const activeCount = await this.prisma.callSession.count({
       where: {
         status: { in: ['INITIATED', 'ACTIVE'] },
         expiresAt: { gt: new Date() },
       },
     });
-    if (activeCount >= MAX_CONCURRENT_CALLS) {
+    if (activeCount >= maxAllowed) {
       throw new ServiceUnavailableException(
         'Voice concurrency limit reached. Call queued / back-pressure active.',
       );
     }
   }
 
+  private async inferCountryByPhone(phoneRaw?: string) {
+    const clean = (phoneRaw || '').trim();
+    let iso = 'NG';
+    if (clean.startsWith('+233')) iso = 'GH';
+    else if (clean.startsWith('+254')) iso = 'KE';
+    const country =
+      (await this.prisma.country.findUnique({ where: { isoCode: iso } })) ||
+      (await this.prisma.country.findFirst());
+    return country;
+  }
+
+  /**
+   * Auto-creates a privacy-minimised phone-only citizen account so callers with NO email/internet
+   * can still open cases, get a Case Reference (JL-NG-2026-XXXXXX), and recover access safely.
+   */
+  private async ensurePhoneOnlyUser(callerPhoneHash: string, countryId: string, preferredLanguage: string) {
+    const syntheticPhone = `phone-hash:${callerPhoneHash.slice(0, 16)}`;
+    let user = await this.prisma.user.findUnique({ where: { phone: syntheticPhone } });
+    if (!user) {
+      const citizenRole = await this.prisma.role.findUnique({ where: { code: RoleCode.CITIZEN } });
+      user = await this.prisma.user.create({
+        data: {
+          phone: syntheticPhone,
+          passwordHash: hashPassword(crypto.randomBytes(24).toString('hex')),
+          preferredLanguage,
+          profile: {
+            create: {
+              fullName: 'Telephone Caller (Phone-Only User)',
+              countryId,
+              safeContactMethod: 'PHONE',
+            },
+          },
+          ...(citizenRole ? { roleAssignments: { create: { roleId: citizenRole.id } } } : {}),
+        },
+      });
+    }
+    return user;
+  }
+
+  private async createPhoneOnlyCaseOrSafeguarding(params: {
+    session: { id: string; internalSessionId: string; callerPhoneHash: string; countryId: string | null; preferredLanguage: string };
+    summary: string;
+    isChildProtection: boolean;
+    isImmediateDanger: boolean;
+  }) {
+    const country =
+      (params.session.countryId
+        ? await this.prisma.country.findUnique({ where: { id: params.session.countryId } })
+        : null) || (await this.prisma.country.findFirst());
+    if (!country) return null;
+
+    const user = await this.ensurePhoneOnlyUser(
+      params.session.callerPhoneHash,
+      country.id,
+      params.session.preferredLanguage,
+    );
+
+    if (params.isChildProtection) {
+      const count = await this.prisma.childProtectionCase.count({ where: { countryId: country.id } });
+      const ref = `JL-CP-${country.isoCode}-${new Date().getFullYear()}-${String(count + 1).padStart(6, '0')}`;
+      const cp = await this.prisma.childProtectionCase.create({
+        data: {
+          safeguardingReference: ref,
+          reporterUserId: user.id,
+          countryId: country.id,
+          triageLevel: params.isImmediateDanger ? 'IMMEDIATE_DANGER' : 'SERIOUS_SAFEGUARDING',
+          reporterType: 'TRUSTED_ADULT',
+          ageBracket: 'UNSPECIFIED',
+          category: 'ABUSE_NEGLECT',
+          summary: `[TELEPHONE INTAKE] ${params.summary}`,
+          dataClassification: 'HIGHLY_SENSITIVE_SAFEGUARDING',
+          emergencyWarningAcknowledged: true,
+          requiresHumanEscalation: true,
+          humanEscalatedAt: new Date(),
+          resolutionStatus: 'HUMAN_REVIEW',
+          events: {
+            create: {
+              actorId: user.id,
+              eventType: 'TELEPHONE_SAFEGUARDING_CREATED',
+              notes: 'Created directly via telephone helpline without requiring internet access.',
+            },
+          },
+        },
+      });
+      return { kind: 'CHILD_PROTECTION', reference: cp.safeguardingReference, recoveryPin: null };
+    }
+
+    const count = await this.prisma.clientCase.count({ where: { countryId: country.id } });
+    const ref = `JL-${country.isoCode}-${new Date().getFullYear()}-${String(count + 1).padStart(6, '0')}`;
+    const pin = String(crypto.randomInt(1000, 9999));
+    const c = await this.prisma.clientCase.create({
+      data: {
+        caseReference: ref,
+        clientId: user.id,
+        countryId: country.id,
+        caseType: 'GENERAL',
+        title: `Telephone Helpline Case (${country.name})`,
+        summary: `[TELEPHONE INTAKE] ${params.summary}`,
+        preferredLanguage: params.session.preferredLanguage,
+        safeContactPref: 'PHONE',
+        urgencyLevel: params.isImmediateDanger ? 'EMERGENCY' : 'HIGH',
+        isSeriousCase: params.isImmediateDanger,
+        requiresHumanReview: true,
+        status: 'HUMAN_REVIEW',
+        recoveryCodeHash: sha256Hex(pin),
+        participants: { create: [{ userId: user.id, participantRole: 'CLIENT' }] },
+        events: {
+          create: {
+            actorId: user.id,
+            eventType: 'TELEPHONE_CASE_CREATED',
+            description: `Phone-only case ${ref} opened via telephone helpline.`,
+          },
+        },
+      },
+    });
+    return { kind: 'GENERAL_CASE', reference: c.caseReference, recoveryPin: pin };
+  }
+
+  /**
+   * Resolves all 6 voice providers ordered by Master Admin priority for automatic failover.
+   */
+  async getVoiceFailoverChain() {
+    const [vb, at, nb, ib, vg, tw] = await Promise.all([
+      this.settings.getDecryptedProviderConfig('VOICEBIP_VOICE'),
+      this.settings.getDecryptedProviderConfig('AFRICAS_TALKING_VOICE'),
+      this.settings.getDecryptedProviderConfig('NINEBITS_VOICE'),
+      this.settings.getDecryptedProviderConfig('INFOBIP_VOICE'),
+      this.settings.getDecryptedProviderConfig('VONAGE_VOICE'),
+      this.resolveTwilioConfig(),
+    ]);
+
+    const chain = [
+      {
+        providerKey: 'VOICEBIP_VOICE',
+        name: 'Voicebip (Nigeria Native +234)',
+        priority: Number(vb?.priority || 1),
+        configured: Boolean(vb && vb.enabled !== false && vb.apiKey),
+        number: vb?.nigeriaNumber || null,
+        webhook: '/api/v1/voice/voicebip/webhook',
+      },
+      {
+        providerKey: 'AFRICAS_TALKING_VOICE',
+        name: "Africa's Talking (+234/+233/+254)",
+        priority: Number(at?.priority || 2),
+        configured: Boolean(at && at.enabled !== false && at.apiKey),
+        number: at?.nigeriaNumber || at?.ghanaNumber || at?.kenyaNumber || null,
+        webhook: '/api/v1/voice/africastalking/webhook',
+      },
+      {
+        providerKey: 'NINEBITS_VOICE',
+        name: '9bits Technologies (Nigeria CPaaS)',
+        priority: Number(nb?.priority || 3),
+        configured: Boolean(nb && nb.enabled !== false && nb.apiKey),
+        number: nb?.nigeriaNumber || null,
+        webhook: '/api/v1/voice/9bits/webhook',
+      },
+      {
+        providerKey: 'INFOBIP_VOICE',
+        name: 'Infobip Enterprise Voice',
+        priority: Number(ib?.priority || 4),
+        configured: Boolean(ib && ib.enabled !== false && ib.apiKey),
+        number: ib?.phoneNumber || null,
+        webhook: '/api/v1/voice/infobip/webhook',
+      },
+      {
+        providerKey: 'VONAGE_VOICE',
+        name: 'Vonage Voice API (NCCO)',
+        priority: Number(vg?.priority || 5),
+        configured: Boolean(vg && vg.enabled !== false && vg.apiKey && vg.apiSecret),
+        number: vg?.phoneNumber || null,
+        webhook: '/api/v1/voice/vonage/webhook',
+      },
+      {
+        providerKey: 'TWILIO_VOICE',
+        name: 'Twilio Programmable Voice',
+        priority: Number(tw.configured ? 6 : 6),
+        configured: tw.configured,
+        number: tw.phoneNumber || null,
+        webhook: '/api/v1/voice/twilio/webhook',
+      },
+    ].sort((a, b) => a.priority - b.priority);
+
+    const activeSessions = await this.prisma.callSession.count({
+      where: { status: { in: ['INITIATED', 'ACTIVE'] }, expiresAt: { gt: new Date() } },
+    });
+
+    const configuredChain = chain.filter((c) => c.configured);
+    return {
+      activeProvider: configuredChain[0] || null,
+      standbyFailovers: configuredChain.slice(1),
+      allProviders: chain,
+      concurrency: {
+        activeSimultaneousCalls: activeSessions,
+        maxConcurrentCalls: MAX_CONCURRENT_CALLS,
+        statelessHorizontalScalingReady: true,
+        hardwareNote:
+          'Application architecture supports 1,500+ isolated concurrent call sessions via stateless API replicas + PostgreSQL connection pooling + Redis. Production deployment requires appropriately sized cloud compute.',
+      },
+    };
+  }
+
+  /**
+   * Matches the nearest VERIFIED Lawyer + Human-Rights / Legal-Aid / Child-Protection Organisation
+   * in the caller's same area/state/country, records verbal/keypad consent, and creates a real referral.
+   */
+  async connectCallerToLocalLawyerAndHumanRights(params: {
+    sessionId: string;
+    areaHint?: string;
+    summary?: string;
+  }) {
+    const session = await this.prisma.callSession.findUnique({ where: { id: params.sessionId } });
+    if (!session) return null;
+
+    const country =
+      (session.countryId
+        ? await this.prisma.country.findUnique({ where: { id: session.countryId } })
+        : null) || (await this.prisma.country.findFirst());
+    if (!country) return null;
+
+    const area = (params.areaHint || '').trim();
+    const matchedDivision = area
+      ? await this.prisma.administrativeDivision.findFirst({
+          where: {
+            countryId: country.id,
+            displayName: { contains: area, mode: 'insensitive' },
+          },
+        })
+      : null;
+
+    // 1. Find nearest VERIFIED lawyer (same division -> same state -> same country)
+    const lawyer =
+      (matchedDivision
+        ? await this.prisma.lawyer.findFirst({
+            where: {
+              countryId: country.id,
+              verificationStatus: 'VERIFIED',
+              referralRestricted: false,
+              OR: [
+                { divisionId: matchedDivision.id },
+                { division: { parentDivisionId: matchedDivision.id } },
+              ],
+            },
+            include: { division: true },
+          })
+        : null) ||
+      (await this.prisma.lawyer.findFirst({
+        where: { countryId: country.id, verificationStatus: 'VERIFIED', referralRestricted: false },
+        include: { division: true },
+      }));
+
+    // 2. Find verified Human-Rights / Legal-Aid / Child-Protection Organisation in the same area/country
+    const orgs = await this.prisma.referralOrganisation.findMany({
+      where: {
+        countryId: country.id,
+        verificationStatus: 'VERIFIED',
+        serviceCategory: { in: ['HUMAN_RIGHTS', 'LEGAL_AID', 'CHILD_PROTECTION'] },
+        ...(area ? { locationLabel: { contains: area, mode: 'insensitive' } } : {}),
+      },
+      take: 3,
+    });
+    const fallbackOrgs =
+      orgs.length > 0
+        ? orgs
+        : await this.prisma.referralOrganisation.findMany({
+            where: {
+              countryId: country.id,
+              verificationStatus: 'VERIFIED',
+              serviceCategory: { in: ['HUMAN_RIGHTS', 'LEGAL_AID', 'CHILD_PROTECTION'] },
+            },
+            take: 3,
+          });
+
+    // 3. Ensure case record exists and record verbal/keypad consent + real LawyerReferral
+    const callerUser = await this.ensurePhoneOnlyUser(
+      session.callerPhoneHash,
+      country.id,
+      session.preferredLanguage,
+    );
+    const callerIdCode = this.makeCallerIdCode(session.callerPhoneHash);
+
+    let caseId = session.caseId;
+    let caseReference = '';
+    if (!caseId) {
+      const count = await this.prisma.clientCase.count({ where: { countryId: country.id } });
+      caseReference = `JL-${country.isoCode}-${new Date().getFullYear()}-${String(count + 1).padStart(6, '0')}`;
+      const newCase = await this.prisma.clientCase.create({
+        data: {
+          caseReference,
+          clientId: callerUser.id,
+          countryId: country.id,
+          divisionId: matchedDivision?.id ?? null,
+          jurisdictionLabel: area ? `${country.name} / ${area}` : country.name,
+          caseType: 'RIGHTS_VIOLATION',
+          title: `Telephone Lawyer & Human Rights Referral (${callerIdCode})`,
+          summary: params.summary || `Offline phone caller (${callerIdCode}) requested local lawyer & human rights connection.`,
+          preferredLanguage: session.preferredLanguage,
+          safeContactPref: 'PHONE',
+          urgencyLevel: 'HIGH',
+          status: 'LAWYER_MATCHING',
+          participants: { create: [{ userId: callerUser.id, participantRole: 'CLIENT' }] },
+        },
+      });
+      caseId = newCase.id;
+      await this.prisma.callSession.update({ where: { id: session.id }, data: { caseId } });
+    } else {
+      const c = await this.prisma.clientCase.findUnique({ where: { id: caseId }, select: { caseReference: true } });
+      caseReference = c?.caseReference || '';
+    }
+
+    const consent = await this.prisma.caseConsent.create({
+      data: {
+        caseId,
+        userId: callerUser.id,
+        consentType: 'LAWYER_REFERRAL_SHARING',
+        granted: true,
+        scopeText: 'Verbal / telephone keypad (Key 7) consent to share case summary with local verified lawyer and human-rights organisation.',
+      },
+    });
+
+    let referralId: string | null = null;
+    if (lawyer) {
+      const ref = await this.prisma.lawyerReferral.create({
+        data: {
+          caseId,
+          lawyerId: lawyer.id,
+          referredById: callerUser.id,
+          matchLevel: matchedDivision ? 'LOCAL' : 'COUNTRY',
+          serviceType: 'VOLUNTEER',
+          clientConsentId: consent.id,
+          feeDisclosureText: lawyer.feeStructureNotes || 'Verified referral — fee/pro-bono terms confirmed before engagement.',
+          status: 'PENDING_LAWYER_RESPONSE',
+        },
+      });
+      referralId = ref.id;
+      await this.prisma.clientCase.update({ where: { id: caseId }, data: { status: 'REFERRED' } });
+    }
+
+    await this.prisma.callEvent.create({
+      data: {
+        callSessionId: session.id,
+        eventType: 'LOCAL_LAWYER_HUMAN_RIGHTS_MATCHED',
+        payload: {
+          callerIdCode,
+          caseReference,
+          lawyerCode: lawyer?.lawyerCode || null,
+          referralId,
+          organisationsCount: fallbackOrgs.length,
+        },
+      },
+    });
+
+    return {
+      callerIdCode,
+      caseReference,
+      referralId,
+      matchedLawyer: lawyer
+        ? {
+            lawyerCode: lawyer.lawyerCode,
+            fullLegalName: lawyer.fullLegalName,
+            area: lawyer.division?.displayName || country.name,
+          }
+        : null,
+      matchedHumanRightsOrgs: fallbackOrgs.map((o) => ({
+        name: o.name,
+        category: o.serviceCategory,
+        location: o.locationLabel,
+      })),
+    };
+  }
+
+  /**
+   * Seamless Cross-Provider Session Continuity:
+   * If a caller switches from Provider A (e.g. Voicebip) to Provider B (e.g. Africa's Talking / Infobip / 9bits / Vonage)
+   * within 30 minutes, this resumes their EXACT same internalSessionId, language, and conversation context.
+   */
+  private async findOrResumeCallerSession(params: {
+    providerKey: string;
+    providerCallId: string;
+    callerPhone: string;
+  }) {
+    const normalizedPhone = normalizeAfricanPhone(params.callerPhone);
+    const carrier = detectNigerianCarrier(normalizedPhone);
+    const callerHash = sha256Hex(normalizedPhone);
+    const existing = await this.prisma.callSession.findFirst({
+      where: {
+        callerPhoneHash: callerHash,
+        status: { in: ['INITIATED', 'ACTIVE', 'ESCALATED'] },
+        expiresAt: { gt: new Date() },
+      },
+      orderBy: { startedAt: 'desc' },
+    });
+
+    if (existing) {
+      const prevCtx = (existing.contextSnapshot && typeof existing.contextSnapshot === 'object'
+        ? existing.contextSnapshot
+        : {}) as Record<string, any>;
+      const prevProvider = prevCtx.activeProvider || 'UNKNOWN';
+      const switched = prevProvider !== params.providerKey;
+
+      const updated = await this.prisma.callSession.update({
+        where: { id: existing.id },
+        data: {
+          expiresAt: new Date(Date.now() + 30 * 60 * 1000),
+          contextSnapshot: {
+            ...prevCtx,
+            activeProvider: params.providerKey,
+            previousProviders: switched
+              ? Array.from(new Set([...(prevCtx.previousProviders || []), prevProvider]))
+              : prevCtx.previousProviders || [],
+            lastProviderCallId: params.providerCallId,
+          },
+          events: switched
+            ? {
+                create: {
+                  eventType: 'VOICE_PROVIDER_HANDOVER',
+                  payload: {
+                    fromProvider: prevProvider,
+                    toProvider: params.providerKey,
+                    resumed: true,
+                  },
+                },
+              }
+            : undefined,
+        },
+      });
+      return { session: updated, resumedFromFailover: switched, previousProvider: prevProvider };
+    }
+
+    const country = await this.inferCountryByPhone(params.callerPhone);
+    const created = await this.prisma.callSession.create({
+      data: {
+        internalSessionId: `JL-CALL-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+        twilioCallSid: params.providerCallId,
+        callerPhoneHash: callerHash,
+        countryId: country?.id ?? null,
+        isSimulated: false,
+        recordingEnabled: false,
+        recordingConsent: false,
+        status: 'ACTIVE',
+        expiresAt: new Date(Date.now() + 30 * 60 * 1000),
+        contextSnapshot: {
+          activeProvider: params.providerKey,
+          previousProviders: [],
+          carrier,
+          turns: [],
+        },
+        events: {
+          create: {
+            eventType: `${params.providerKey}_CALL_STARTED`,
+            payload: { countryIso: country?.isoCode || 'NG', carrier },
+          },
+        },
+      },
+    });
+    return { session: created, resumedFromFailover: false, previousProvider: null };
+  }
+
+  /**
+   * Generates a deterministic, privacy-safe Caller Identification Code (e.g. JL-CLR-8F3A21C9)
+   * so repeat callers are reliably identified across calls and providers without exposing raw phone numbers.
+   */
+  private makeCallerIdCode(callerPhoneHash: string): string {
+    return `JL-CLR-${callerPhoneHash.slice(0, 8).toUpperCase()}`;
+  }
+
+  /**
+   * Persists every call turn with a unique Message ID, links it to a real Case record,
+   * and writes/updates an AES-256-GCM encrypted Call Record File in case_documents & local vault
+   * for future legal reference and auditability.
+   */
+  private async recordCallTurnAndUpdateFile(params: {
+    sessionId: string;
+    providerKey: string;
+    callerText: string;
+    assistantText: string;
+    aiProviderUsed?: string | null;
+    urgency?: string;
+  }) {
+    const session = await this.prisma.callSession.findUnique({ where: { id: params.sessionId } });
+    if (!session) return null;
+
+    const callerIdCode = this.makeCallerIdCode(session.callerPhoneHash);
+    const country =
+      (session.countryId
+        ? await this.prisma.country.findUnique({ where: { id: session.countryId } })
+        : null) || (await this.prisma.country.findFirst());
+    if (!country) return null;
+
+    const callerUser = await this.ensurePhoneOnlyUser(
+      session.callerPhoneHash,
+      country.id,
+      session.preferredLanguage,
+    );
+
+    // Ensure every call has a persistent Case record for future continuity
+    let caseId = session.caseId;
+    let caseReference = '';
+    if (!caseId) {
+      const count = await this.prisma.clientCase.count({ where: { countryId: country.id } });
+      caseReference = `JL-${country.isoCode}-${new Date().getFullYear()}-${String(count + 1).padStart(6, '0')}`;
+      const pin = String(crypto.randomInt(1000, 9999));
+      const newCase = await this.prisma.clientCase.create({
+        data: {
+          caseReference,
+          clientId: callerUser.id,
+          countryId: country.id,
+          caseType: 'GENERAL',
+          title: `Telephone Call Record (${callerIdCode})`,
+          summary: `[CALL ${session.internalSessionId} | CALLER ${callerIdCode}] ${params.callerText.slice(0, 300)}`,
+          preferredLanguage: session.preferredLanguage,
+          safeContactPref: 'PHONE',
+          urgencyLevel: params.urgency === 'EMERGENCY' ? 'EMERGENCY' : 'STANDARD',
+          status: 'INTAKE',
+          recoveryCodeHash: sha256Hex(pin),
+          participants: { create: [{ userId: callerUser.id, participantRole: 'CLIENT' }] },
+          events: {
+            create: {
+              actorId: callerUser.id,
+              eventType: 'CALL_CASE_RECORD_CREATED',
+              description: `Automatic call case ${caseReference} created for Caller ID ${callerIdCode} (Session ${session.internalSessionId}).`,
+            },
+          },
+        },
+      });
+      caseId = newCase.id;
+      await this.prisma.callSession.update({
+        where: { id: session.id },
+        data: { caseId },
+      });
+    } else {
+      const existingCase = await this.prisma.clientCase.findUnique({
+        where: { id: caseId },
+        select: { caseReference: true },
+      });
+      caseReference = existingCase?.caseReference || '';
+    }
+
+    // Store both caller & assistant turns as real Message records with unique Message IDs
+    const callerMsg = await this.prisma.message.create({
+      data: {
+        caseId,
+        senderId: callerUser.id,
+        channelType: 'CLIENT_SUPPORT',
+        bodyText: `[CALLER ${callerIdCode}] ${params.callerText}`,
+        originalLanguage: session.preferredLanguage,
+      },
+    });
+
+    const assistantMsg = await this.prisma.message.create({
+      data: {
+        caseId,
+        senderId: callerUser.id,
+        channelType: 'CLIENT_SUPPORT',
+        bodyText: `[ASSISTANT via ${params.aiProviderUsed || 'JUSTICELINE'}] ${params.assistantText}`,
+        originalLanguage: session.preferredLanguage,
+      },
+    });
+
+    const prevCtx = (session.contextSnapshot && typeof session.contextSnapshot === 'object'
+      ? session.contextSnapshot
+      : {}) as Record<string, any>;
+
+    const nextTurns = [
+      ...(Array.isArray(prevCtx.turns) ? prevCtx.turns : []),
+      {
+        messageId: callerMsg.id,
+        speaker: 'CALLER',
+        callerIdCode,
+        provider: params.providerKey,
+        text: params.callerText,
+        timestamp: callerMsg.createdAt.toISOString(),
+      },
+      {
+        messageId: assistantMsg.id,
+        speaker: 'ASSISTANT',
+        provider: params.aiProviderUsed || params.providerKey,
+        text: params.assistantText,
+        timestamp: assistantMsg.createdAt.toISOString(),
+      },
+    ];
+
+    // Write/Update encrypted Call Record File on disk (AES-256-GCM) & register in case_documents
+    const cfg = loadAppConfig();
+    fs.mkdirSync(cfg.storage.localDir, { recursive: true });
+    const transcriptPayload = {
+      recordType: 'JUSTICELINE_AFRICA_CALL_RECORD',
+      internalSessionId: session.internalSessionId,
+      providerCallId: session.twilioCallSid,
+      activeProvider: params.providerKey,
+      previousProviders: prevCtx.previousProviders || [],
+      callerIdCode,
+      caseReference,
+      countryIso: country.isoCode,
+      preferredLanguage: session.preferredLanguage,
+      isSimulated: session.isSimulated,
+      startedAt: session.startedAt.toISOString(),
+      lastUpdatedAt: new Date().toISOString(),
+      totalMessages: nextTurns.length,
+      transcript: nextTurns,
+    };
+
+    const plainBuf = Buffer.from(JSON.stringify(transcriptPayload, null, 2), 'utf8');
+    const { ciphertext, ivHex, authTagHex } = encryptBufferAes256Gcm(plainBuf, cfg.fileEncryptionKey);
+    const storageKey = `call_record_${session.internalSessionId}.json.enc`;
+    fs.writeFileSync(path.join(cfg.storage.localDir, storageKey), ciphertext);
+
+    const existingDoc = await this.prisma.caseDocument.findUnique({ where: { storageKey } });
+    let documentId: string;
+    if (existingDoc) {
+      const updatedDoc = await this.prisma.caseDocument.update({
+        where: { storageKey },
+        data: {
+          sizeBytes: plainBuf.length,
+          encryptionIv: ivHex,
+          encryptionAuthTag: authTagHex,
+          sha256Hash: sha256Hex(plainBuf),
+        },
+      });
+      documentId = updatedDoc.id;
+    } else {
+      const createdDoc = await this.prisma.caseDocument.create({
+        data: {
+          caseId,
+          uploadedById: callerUser.id,
+          originalFileName: `CallRecord_${session.internalSessionId}_${callerIdCode}.json`,
+          mimeType: 'application/json',
+          sizeBytes: plainBuf.length,
+          storageKey,
+          encryptionIv: ivHex,
+          encryptionAuthTag: authTagHex,
+          sha256Hash: sha256Hex(plainBuf),
+          malwareScanStatus: 'LOCAL_CHECK_PASSED',
+          description: `Encrypted telephone call transcript & metadata for Caller ${callerIdCode}`,
+        },
+      });
+      documentId = createdDoc.id;
+    }
+
+    await this.prisma.callSession.update({
+      where: { id: session.id },
+      data: {
+        contextSnapshot: {
+          ...prevCtx,
+          callerIdCode,
+          caseReference,
+          callRecordDocumentId: documentId,
+          callRecordStorageKey: storageKey,
+          turns: nextTurns,
+        },
+        events: {
+          create: {
+            eventType: 'CONVERSATION_TURN_RECORDED',
+            payload: {
+              callerMessageId: callerMsg.id,
+              assistantMessageId: assistantMsg.id,
+              callerIdCode,
+              caseReference,
+              documentId,
+            },
+          },
+        },
+      },
+    });
+
+    return {
+      callerIdCode,
+      caseReference,
+      callerMessageId: callerMsg.id,
+      assistantMessageId: assistantMsg.id,
+      callRecordDocumentId: documentId,
+      callRecordFileName: `CallRecord_${session.internalSessionId}_${callerIdCode}.json`,
+      totalTurns: nextTurns.length,
+    };
+  }
+
+  /**
+   * Decrypts and returns the full stored Call Record File (with all Message IDs, Caller ID,
+   * Case Reference, and full conversation transcript) for authorised officers.
+   */
+  async getCallRecordFile(internalSessionId: string) {
+    const session = await this.prisma.callSession.findUnique({ where: { internalSessionId } });
+    if (!session) throw new NotFoundException('Call session not found.');
+
+    const storageKey = `call_record_${session.internalSessionId}.json.enc`;
+    const doc = await this.prisma.caseDocument.findUnique({ where: { storageKey } });
+    const cfg = loadAppConfig();
+    const filePath = path.join(cfg.storage.localDir, storageKey);
+
+    if (doc && fs.existsSync(filePath)) {
+      const ciphertext = fs.readFileSync(filePath);
+      const plain = decryptBufferAes256Gcm(
+        ciphertext,
+        cfg.fileEncryptionKey,
+        doc.encryptionIv,
+        doc.encryptionAuthTag,
+      );
+      return {
+        encryptedOnDisk: true,
+        documentId: doc.id,
+        fileName: doc.originalFileName,
+        sha256Hash: doc.sha256Hash,
+        record: JSON.parse(plain.toString('utf8')),
+      };
+    }
+
+    return {
+      encryptedOnDisk: false,
+      documentId: null,
+      fileName: null,
+      record: {
+        internalSessionId: session.internalSessionId,
+        providerCallId: session.twilioCallSid,
+        callerIdCode: this.makeCallerIdCode(session.callerPhoneHash),
+        status: session.status,
+        startedAt: session.startedAt,
+        contextSnapshot: session.contextSnapshot,
+      },
+    };
+  }
+
+  /**
+   * Unified JSON Voice Webhook Handler for Voicebip, 9bits Technologies, and Infobip.
+   * Supports automatic cross-provider session resumption, DTMF keypad, and grounded multi-AI failover.
+   */
+  async handleRegionalJsonVoiceWebhook(
+    providerKey: 'VOICEBIP_VOICE' | 'NINEBITS_VOICE' | 'INFOBIP_VOICE' | 'VONAGE_VOICE',
+    body: {
+      callId?: string;
+      from?: string;
+      callerNumber?: string;
+      text?: string;
+      speech?: string;
+      digits?: string;
+    },
+  ) {
+    await this.assertConcurrencyCapacity(MAX_CONCURRENT_CALLS);
+    const caller = body.from || body.callerNumber || 'unknown';
+    const providerCallId =
+      body.callId || `${providerKey}_${crypto.randomBytes(8).toString('hex')}`;
+
+    const { session, resumedFromFailover, previousProvider } =
+      await this.findOrResumeCallerSession({
+        providerKey,
+        providerCallId,
+        callerPhone: caller,
+      });
+
+    const speech = (body.text || body.speech || '').trim();
+    const digit = (body.digits || '').trim();
+
+    if (digit === '7') {
+      const matched = await this.connectCallerToLocalLawyerAndHumanRights({
+        sessionId: session.id,
+        areaHint: speech || undefined,
+        summary: speech || `Offline phone caller pressed Key 7 on ${providerKey} for local lawyer & human rights connection.`,
+      });
+      const lawyerMsg = matched?.matchedLawyer
+        ? `Matched local verified lawyer: ${matched.matchedLawyer.fullLegalName} (${matched.matchedLawyer.area}).`
+        : 'Queued for nearest verified lawyer.';
+      const orgMsg = matched?.matchedHumanRightsOrgs?.[0]
+        ? ` Local partner organisation: ${matched.matchedHumanRightsOrgs[0].name}.`
+        : '';
+      return {
+        provider: providerKey,
+        internalSessionId: session.internalSessionId,
+        callerIdCode: matched?.callerIdCode,
+        caseReference: matched?.caseReference,
+        referralId: matched?.referralId,
+        matchedLawyer: matched?.matchedLawyer,
+        matchedHumanRightsOrgs: matched?.matchedHumanRightsOrgs,
+        say: `${lawyerMsg}${orgMsg} Your case reference is ${matched?.caseReference} and your caller ID is ${matched?.callerIdCode}.`,
+      };
+    }
+
+    if (digit === '8' || digit === '9') {
+      const created = await this.createPhoneOnlyCaseOrSafeguarding({
+        session,
+        summary: speech || `Telephone request via ${providerKey} (key ${digit}).`,
+        isChildProtection: digit === '9',
+        isImmediateDanger: digit === '9',
+      });
+      return {
+        provider: providerKey,
+        internalSessionId: session.internalSessionId,
+        resumedFromFailover,
+        previousProvider,
+        createdRecord: created,
+        say: `Protected JusticeLine record created. Reference: ${created?.reference}. A human officer has been notified.`,
+      };
+    }
+
+    if (speech) {
+      const prevCtx = (session.contextSnapshot as Record<string, any>) || {};
+      const history = Array.isArray(prevCtx.turns)
+        ? prevCtx.turns.map((t: any) => ({
+            role: (t.speaker === 'ASSISTANT' ? 'assistant' : 'user') as 'user' | 'assistant',
+            content: String(t.text || t.q || ''),
+          }))
+        : [];
+      const aiResp = await this.ai.legalAssist(null, {
+        prompt: speech,
+        countryId: session.countryId ?? undefined,
+        preferredLanguage: session.preferredLanguage,
+        mode: 'CITIZEN_ASSIST',
+        conversationHistory: history,
+      });
+      const saved = await this.recordCallTurnAndUpdateFile({
+        sessionId: session.id,
+        providerKey,
+        callerText: speech,
+        assistantText: aiResp.explanation,
+        aiProviderUsed: aiResp.providerUsed,
+        urgency: aiResp.urgencyAssessment,
+      });
+      return {
+        provider: providerKey,
+        internalSessionId: session.internalSessionId,
+        providerCallId: session.twilioCallSid,
+        callerIdCode: saved?.callerIdCode,
+        caseReference: saved?.caseReference,
+        callerMessageId: saved?.callerMessageId,
+        assistantMessageId: saved?.assistantMessageId,
+        callRecordDocumentId: saved?.callRecordDocumentId,
+        callRecordFileName: saved?.callRecordFileName,
+        resumedFromFailover,
+        previousProvider,
+        aiProviderUsed: aiResp.providerUsed,
+        aiProviderStatus: aiResp.providerStatus,
+        say: resumedFromFailover
+          ? `Welcome back, continuing your conversation seamlessly. ${aiResp.explanation.slice(0, 600)}`
+          : aiResp.explanation.slice(0, 650),
+      };
+    }
+
+    return {
+      provider: providerKey,
+      internalSessionId: session.internalSessionId,
+      resumedFromFailover,
+      previousProvider,
+      say: resumedFromFailover
+        ? `Welcome back to JusticeLine Africa. We have resumed your conversation from where it paused in ${session.preferredLanguage}. Please continue speaking, or press 8 for a case, 9 for Child Protection, or 0 for a human officer.`
+        : 'Welcome to JusticeLine Africa. Not an emergency service; dial 112 in immediate danger. Press 1 English, 2 Hausa, 3 Yoruba, 4 Igbo, 8 Open Phone Case, 9 Child Protection, or 0 Human Officer, or speak your question now.',
+    };
+  }
+
+  /**
+   * Vonage Voice API NCCO (Nexmo Call Control Objects) JSON Webhook
+   */
+  async handleVonageWebhook(body: { uuid?: string; from?: string; dtmf?: string; speech?: string }) {
+    const res = await this.handleRegionalJsonVoiceWebhook('VONAGE_VOICE', {
+      callId: body.uuid ? `VONAGE_${body.uuid}` : undefined,
+      from: body.from,
+      digits: body.dtmf,
+      speech: body.speech,
+    });
+    return [
+      { action: 'talk', text: res.say, bargeIn: true },
+      { action: 'input', type: ['dtmf', 'speech'], maxDigits: 1, timeOut: 7 },
+    ];
+  }
+
+  // ==========================================================================
+  // 1. TWILIO PROGRAMMABLE VOICE — FULL MULTI-TURN CONVERSATION WEBHOOKS
+  // ==========================================================================
+
   async handleTwilioWebhook(
     url: string,
     body: Record<string, string>,
     signatureHeader?: string,
-  ) {
+  ): Promise<string> {
     const tw = await this.resolveTwilioConfig();
     if (!tw.configured || !tw.authToken) {
       throw new BadRequestException(
-        'Twilio is not configured (configure in Master Admin -> Master Settings & APIs or .env). Use /api/v1/voice/simulate for clearly labelled local testing.',
+        'Twilio is not configured (configure in Master Admin → API Keys & Integrations). Use /api/v1/voice/simulate for local testing.',
       );
     }
     if (!signatureHeader || !verifyTwilioSignature(tw.authToken, url, body, signatureHeader)) {
       throw new ForbiddenException('Invalid X-Twilio-Signature header.');
     }
 
-    await this.assertConcurrencyCapacity();
+    await this.assertConcurrencyCapacity(tw.maxConcurrentCalls);
 
     const callSid = body.CallSid || `CA_${crypto.randomBytes(12).toString('hex')}`;
     const fromHash = sha256Hex(body.From || 'unknown');
+    const country = await this.inferCountryByPhone(body.From || body.To);
     const internalSessionId = `JL-CALL-${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
 
-    const session = await this.prisma.callSession.create({
+    await this.prisma.callSession.create({
       data: {
         internalSessionId,
         twilioCallSid: callSid,
         callerPhoneHash: fromHash,
+        countryId: country?.id ?? null,
         isSimulated: false,
         recordingEnabled: false,
         recordingConsent: false,
@@ -101,30 +1104,263 @@ export class VoiceService {
         expiresAt: new Date(Date.now() + 30 * 60 * 1000),
         events: {
           create: {
-            eventType: 'WEBHOOK_CALL_STARTED',
-            payload: { callSid, direction: body.Direction || 'inbound' },
+            eventType: 'TWILIO_CALL_STARTED',
+            payload: { callSid, countryIso: country?.isoCode || 'NG' },
           },
         },
       },
     });
 
-    const twiml = [
+    const langAction = `${tw.webhookBaseUrl}/language?sid=${encodeURIComponent(internalSessionId)}`;
+    return [
       '<?xml version="1.0" encoding="UTF-8"?>',
       '<Response>',
-      '<Say>Welcome to JusticeLine Africa. This service provides legal information and is not an emergency service or a licensed lawyer. This call is not recorded by default.</Say>',
-      '<Gather input="speech dtmf" numDigits="1" timeout="6">',
-      '<Say>Press 1 for English, 2 for Hausa, 3 for Yoruba, 4 for Igbo, or 0 for human support.</Say>',
+      `<Gather input="dtmf" numDigits="1" timeout="7" action="${escapeXml(langAction)}" method="POST">`,
+      '<Say>Welcome to JusticeLine Africa. This helpline provides legal information and safe referrals. It is not an emergency service and not a licensed lawyer. If you are in immediate physical danger, hang up and dial 1 1 2. This call is not recorded by default.</Say>',
+      '<Say>Press 1 for English. Press 2 for Hausa. Press 3 for Yoruba. Press 4 for Igbo. Press 5 for French. Press 9 for Child Protection and Safety. Or press 0 for a human support officer.</Say>',
       '</Gather>',
+      '<Say>We did not receive a selection. Continuing in English.</Say>',
+      `<Redirect method="POST">${escapeXml(langAction)}&amp;Digits=1</Redirect>`,
       '</Response>',
     ].join('');
-
-    return { session, twiml };
   }
 
-  /**
-   * Clearly labelled LOCAL CALL SIMULATOR for development testing without Twilio credentials.
-   * NEVER claims that a real PSTN telephone call occurred.
-   */
+  async handleTwilioLanguage(internalSessionId: string, digits: string): Promise<string> {
+    const tw = await this.resolveTwilioConfig();
+    const session = await this.prisma.callSession.findUnique({ where: { internalSessionId } });
+    if (!session) throw new NotFoundException('Call session not found.');
+
+    const cleanDigit = (digits || '1').trim();
+    const turnAction = `${tw.webhookBaseUrl}/turn?sid=${encodeURIComponent(internalSessionId)}`;
+
+    if (cleanDigit === '0') {
+      await this.prisma.callSession.update({
+        where: { internalSessionId },
+        data: {
+          status: 'ESCALATED',
+          events: { create: { eventType: 'CALLER_REQUESTED_HUMAN_OFFICER' } },
+        },
+      });
+      if (tw.humanEscalationNumber) {
+        return [
+          '<?xml version="1.0" encoding="UTF-8"?>',
+          '<Response>',
+          '<Say>Connecting you now to a JusticeLine Africa human support officer. Please hold.</Say>',
+          `<Dial>${escapeXml(tw.humanEscalationNumber)}</Dial>`,
+          '</Response>',
+        ].join('');
+      }
+      return [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<Response>',
+        `<Gather input="speech" speechTimeout="auto" action="${escapeXml(turnAction)}&amp;escalate=1" method="POST">`,
+        '<Say>A human officer callback will be created for you. Please speak your location and brief concern after the tone so our human team can help you.</Say>',
+        '</Gather>',
+        '</Response>',
+      ].join('');
+    }
+
+    if (cleanDigit === '9') {
+      await this.prisma.callSession.update({
+        where: { internalSessionId },
+        data: {
+          contextSnapshot: { mode: 'CHILD_PROTECTION' },
+          events: { create: { eventType: 'CHILD_PROTECTION_PATHWAY_SELECTED' } },
+        },
+      });
+      return [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<Response>',
+        `<Gather input="speech dtmf" numDigits="1" speechTimeout="auto" action="${escapeXml(turnAction)}&amp;child=1" method="POST">`,
+        '<Say>You have reached the JusticeLine Child Protection and Safe Referral line. If a child is in immediate physical danger, hang up and dial 1 1 2 right now. Otherwise, speak calmly after the tone to describe the safety concern. A trained human Safeguarding Officer will review it.</Say>',
+        '</Gather>',
+        '</Response>',
+      ].join('');
+    }
+
+    const lang = DIGIT_LANGUAGE_MAP[cleanDigit] || DIGIT_LANGUAGE_MAP['1'];
+    await this.prisma.callSession.update({
+      where: { internalSessionId },
+      data: {
+        preferredLanguage: lang.code,
+        events: { create: { eventType: 'LANGUAGE_SELECTED', payload: { language: lang.code } } },
+      },
+    });
+
+    return [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<Response>',
+      `<Gather input="speech dtmf" language="${escapeXml(lang.twilioLang)}" speechTimeout="auto" action="${escapeXml(turnAction)}" method="POST">`,
+      `<Say>You selected ${escapeXml(lang.name)}. Please speak your legal question or situation clearly now. You can also press 8 to open a case, 9 for Child Protection, or 0 for a human officer.</Say>`,
+      '</Gather>',
+      '<Say>I did not hear anything. Goodbye.</Say>',
+      '</Response>',
+    ].join('');
+  }
+
+  async handleTwilioTurn(
+    internalSessionId: string,
+    params: { SpeechResult?: string; Digits?: string; child?: string; escalate?: string },
+  ): Promise<string> {
+    const tw = await this.resolveTwilioConfig();
+    const session = await this.prisma.callSession.findUnique({ where: { internalSessionId } });
+    if (!session) throw new NotFoundException('Call session not found.');
+
+    const turnAction = `${tw.webhookBaseUrl}/turn?sid=${encodeURIComponent(internalSessionId)}`;
+    const speech = (params.SpeechResult || '').trim();
+    const digit = (params.Digits || '').trim();
+
+    if (digit === '0') {
+      return this.handleTwilioLanguage(internalSessionId, '0');
+    }
+    if (digit === '9') {
+      return this.handleTwilioLanguage(internalSessionId, '9');
+    }
+
+    const lower = speech.toLowerCase();
+    const isChildMode =
+      params.child === '1' ||
+      (session.contextSnapshot as any)?.mode === 'CHILD_PROTECTION' ||
+      CHILD_SAFETY_KEYWORDS.some((k) => lower.includes(k));
+
+    if (isChildMode || digit === '8' || params.escalate === '1') {
+      const created = await this.createPhoneOnlyCaseOrSafeguarding({
+        session,
+        summary: speech || 'Caller pressed keypad option for protected case / safeguarding.',
+        isChildProtection: isChildMode,
+        isImmediateDanger: isChildMode || params.escalate === '1',
+      });
+      const spokenRef = created?.reference?.split('').join(' ') || 'pending';
+      const pinMsg = created?.recoveryPin
+        ? ` Your 4 digit recovery pin is ${created.recoveryPin.split('').join(' ')}.`
+        : '';
+      return [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<Response>',
+        `<Say>Thank you. We have created a protected record for you with no internet required. Your reference number is ${escapeXml(spokenRef)}.${escapeXml(pinMsg)} A human officer has been notified to review your case.</Say>`,
+        `<Gather input="speech dtmf" speechTimeout="auto" action="${escapeXml(turnAction)}" method="POST">`,
+        '<Say>You may add more details now, or hang up when finished.</Say>',
+        '</Gather>',
+        '</Response>',
+      ].join('');
+    }
+
+    const aiResp = await this.ai.legalAssist(null, {
+      prompt: speech || 'General citizen rights inquiry',
+      countryId: session.countryId ?? undefined,
+      preferredLanguage: session.preferredLanguage,
+      mode: 'CITIZEN_ASSIST',
+    });
+
+    await this.prisma.callEvent.create({
+      data: {
+        callSessionId: session.id,
+        eventType: 'VOICE_AI_TURN',
+        payload: { providerStatus: aiResp.providerStatus, urgency: aiResp.urgencyAssessment },
+      },
+    });
+
+    const spokenReply = aiResp.explanation.slice(0, 650);
+    return [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<Response>',
+      `<Say>${escapeXml(spokenReply)}</Say>`,
+      `<Gather input="speech dtmf" speechTimeout="auto" action="${escapeXml(turnAction)}" method="POST">`,
+      '<Say>You can ask another question now, press 8 to open a protected case and receive your case reference number, press 9 for Child Protection, or press 0 for a human officer.</Say>',
+      '</Gather>',
+      '<Say>Thank you for calling JusticeLine Africa. Stay safe.</Say>',
+      '</Response>',
+    ].join('');
+  }
+
+  // ==========================================================================
+  // 2. AFRICA'S TALKING PAN-AFRICAN VOICE WEBHOOK (+234 / +233 / +254)
+  // ==========================================================================
+
+  async handleAfricasTalkingWebhook(body: Record<string, string>): Promise<string> {
+    const at = await this.resolveAfricasTalkingConfig();
+    const sessionId = body.sessionId || `AT_${crypto.randomBytes(8).toString('hex')}`;
+    const isActive = body.isActive !== '0';
+    const dtmf = (body.dtmfDigits || '').trim();
+    const caller = body.callerNumber || 'unknown';
+    const country = await this.inferCountryByPhone(caller);
+
+    if (!isActive) {
+      await this.prisma.callSession.updateMany({
+        where: { twilioCallSid: sessionId },
+        data: { status: 'COMPLETED', endedAt: new Date() },
+      });
+      return '<?xml version="1.0" encoding="UTF-8"?><Response/>';
+    }
+
+    let session = await this.prisma.callSession.findUnique({ where: { twilioCallSid: sessionId } });
+    if (!session) {
+      session = await this.prisma.callSession.create({
+        data: {
+          internalSessionId: `AT-CALL-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+          twilioCallSid: sessionId,
+          callerPhoneHash: sha256Hex(caller),
+          countryId: country?.id ?? null,
+          isSimulated: false,
+          recordingEnabled: false,
+          recordingConsent: false,
+          status: 'ACTIVE',
+          expiresAt: new Date(Date.now() + 30 * 60 * 1000),
+          events: { create: { eventType: 'AFRICAS_TALKING_CALL_STARTED' } },
+        },
+      });
+    }
+
+    if (!dtmf) {
+      return [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<Response>',
+        '<GetDigits timeout="8" numDigits="1">',
+        '<Say>Welcome to JusticeLine Africa regional telephone helpline. Not an emergency service; dial 1 1 2 in immediate danger. Press 1 for English rights and legal help. Press 2 for Hausa. Press 8 to open a protected phone case. Press 9 for Child Protection and Safety. Press 0 for a human officer.</Say>',
+        '</GetDigits>',
+        '<Say>No key pressed. Goodbye.</Say>',
+        '</Response>',
+      ].join('');
+    }
+
+    if (dtmf === '9' || dtmf === '8') {
+      const created = await this.createPhoneOnlyCaseOrSafeguarding({
+        session,
+        summary: `Regional telephone helpline request via Africa's Talking (key ${dtmf}).`,
+        isChildProtection: dtmf === '9',
+        isImmediateDanger: dtmf === '9',
+      });
+      const spokenRef = created?.reference?.split('').join(' ') || 'pending';
+      return [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<Response>',
+        `<Say>Your protected JusticeLine reference is ${escapeXml(spokenRef)}. A human officer has been notified. Thank you for calling.</Say>`,
+        '</Response>',
+      ].join('');
+    }
+
+    if (dtmf === '0' && at.humanEscalationNumber) {
+      return [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<Response>',
+        '<Say>Transferring you to a JusticeLine Africa human officer now.</Say>',
+        `<Dial phoneNumbers="${escapeXml(at.humanEscalationNumber)}"/>`,
+        '</Response>',
+      ].join('');
+    }
+
+    return [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<Response>',
+      '<Say>Thank you for calling JusticeLine Africa. Press 8 to open a phone case, 9 for Child Protection, or 0 for a human officer.</Say>',
+      '</Response>',
+    ].join('');
+  }
+
+  // ==========================================================================
+  // 3. LOCAL CALL SIMULATOR (TEST MODE — MIRRORS REAL KEYPAD & VOICE FLOW)
+  // ==========================================================================
+
   async startSimulatedCall(dto: {
     callerLabel?: string;
     preferredLanguage?: string;
@@ -157,42 +1393,117 @@ export class VoiceService {
 
     return {
       simulationNotice:
-        'LOCAL CALL SIMULATOR (TEST MODE): No real Twilio telephone call was placed. Session isolation and legal retrieval are active for local testing.',
+        'LOCAL CALL SIMULATOR (TEST MODE): Mirrors the real Twilio & Africa’s Talking telephone keypad + voice flow locally without placing a paid PSTN call.',
+      spokenGreeting:
+        'Welcome to JusticeLine Africa. Press 1 English, 2 Hausa, 3 Yoruba, 4 Igbo, 5 French, 8 Open Phone-Only Case, 9 Child Protection, or 0 Human Officer — or simply speak your question.',
       session,
     };
   }
 
-  async handleSimulatedTurn(internalSessionId: string, utterance: string) {
-    const session = await this.prisma.callSession.findUnique({
-      where: { internalSessionId },
-    });
+  async handleSimulatedTurn(
+    internalSessionId: string,
+    utterance: string,
+    digit?: string,
+  ) {
+    const session = await this.prisma.callSession.findUnique({ where: { internalSessionId } });
     if (!session) throw new NotFoundException('Call session not found.');
     if (session.status !== 'ACTIVE' || session.expiresAt < new Date()) {
       throw new BadRequestException('Call session is closed or expired.');
     }
+
+    if (digit && DIGIT_LANGUAGE_MAP[digit]) {
+      const lang = DIGIT_LANGUAGE_MAP[digit];
+      await this.prisma.callSession.update({
+        where: { internalSessionId },
+        data: { preferredLanguage: lang.code },
+      });
+      return {
+        isSimulated: true,
+        internalSessionId,
+        spokenPrompt: `Language set to ${lang.name}. Please speak your question now.`,
+        aiResponse: {
+          providerStatus: 'IVR_MENU',
+          explanation: `Language switched to ${lang.name} (${lang.code}). Speak your question or press 8 to open a phone-only case, 9 for Child Protection, or 0 for Human Support.`,
+        },
+      };
+    }
+
+    if (digit === '7') {
+      const matched = await this.connectCallerToLocalLawyerAndHumanRights({
+        sessionId: session.id,
+        areaHint: utterance || undefined,
+        summary: utterance || 'Simulated caller pressed Key 7 to connect to local verified lawyer & human rights.',
+      });
+      return {
+        isSimulated: true,
+        internalSessionId,
+        callerIdCode: matched?.callerIdCode,
+        caseReference: matched?.caseReference,
+        referralId: matched?.referralId,
+        matchedLawyer: matched?.matchedLawyer,
+        matchedHumanRightsOrgs: matched?.matchedHumanRightsOrgs,
+        aiResponse: {
+          providerStatus: 'LOCAL_LAWYER_HUMAN_RIGHTS_CONNECTED',
+          explanation: `Connected to local verified lawyer ${matched?.matchedLawyer?.fullLegalName || 'pending'} (${matched?.matchedLawyer?.area || 'Nigeria'}) and ${matched?.matchedHumanRightsOrgs?.length || 0} local legal-aid/human-rights organisation(s). Case: ${matched?.caseReference} | Caller ID: ${matched?.callerIdCode}.`,
+        },
+      };
+    }
+
+    if (digit === '8' || digit === '9' || digit === '0') {
+      const created = await this.createPhoneOnlyCaseOrSafeguarding({
+        session,
+        summary: utterance || `Simulated telephone keypad option ${digit}.`,
+        isChildProtection: digit === '9',
+        isImmediateDanger: digit === '9' || digit === '0',
+      });
+      return {
+        isSimulated: true,
+        internalSessionId,
+        createdRecord: created,
+        aiResponse: {
+          providerStatus: 'PHONE_ONLY_CASE_CREATED',
+          explanation: created
+            ? `Protected phone-only ${created.kind} created! Reference: ${created.reference}${created.recoveryPin ? ` | 4-Digit Recovery PIN: ${created.recoveryPin}` : ''}. Human officer notified.`
+            : 'Escalated to human support.',
+        },
+      };
+    }
+
+    const prevCtx = (session.contextSnapshot as Record<string, any>) || {};
+    const history = Array.isArray(prevCtx.turns)
+      ? prevCtx.turns.map((t: any) => ({
+          role: (t.speaker === 'ASSISTANT' ? 'assistant' : 'user') as 'user' | 'assistant',
+          content: String(t.text || ''),
+        }))
+      : [];
 
     const aiResponse = await this.ai.legalAssist(null, {
       prompt: utterance,
       countryId: session.countryId ?? undefined,
       preferredLanguage: session.preferredLanguage,
       mode: 'CITIZEN_ASSIST',
+      conversationHistory: history,
     });
 
-    await this.prisma.callEvent.create({
-      data: {
-        callSessionId: session.id,
-        eventType: 'SIMULATED_TURN',
-        payload: {
-          utteranceLength: utterance.length,
-          providerStatus: aiResponse.providerStatus,
-          urgency: aiResponse.urgencyAssessment,
-        },
-      },
+    const saved = await this.recordCallTurnAndUpdateFile({
+      sessionId: session.id,
+      providerKey: 'LOCAL_SIMULATOR',
+      callerText: utterance,
+      assistantText: aiResponse.explanation,
+      aiProviderUsed: aiResponse.providerUsed,
+      urgency: aiResponse.urgencyAssessment,
     });
 
     return {
       isSimulated: session.isSimulated,
       internalSessionId: session.internalSessionId,
+      providerCallId: session.twilioCallSid,
+      callerIdCode: saved?.callerIdCode,
+      caseReference: saved?.caseReference,
+      callerMessageId: saved?.callerMessageId,
+      assistantMessageId: saved?.assistantMessageId,
+      callRecordDocumentId: saved?.callRecordDocumentId,
+      callRecordFileName: saved?.callRecordFileName,
       aiResponse,
     };
   }

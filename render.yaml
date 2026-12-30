@@ -1,0 +1,65 @@
+# ==============================================================================
+# JusticeLine Africa — Render Blueprint (Backend API + Managed PostgreSQL)
+# Deploy ONLY after local testing & explicit user approval.
+# Frontend (apps/web) deploys on Vercel and connects via NEXT_PUBLIC_API_URL.
+# ==============================================================================
+
+databases:
+  - name: justiceline-db
+    databaseName: justiceline_prod
+    user: justiceline_user
+    plan: free
+
+services:
+  - type: web
+    name: justiceline-api
+    runtime: node
+    plan: free
+    region: frankfurt
+    buildCommand: npm install --include=dev && npm run build:render
+    startCommand: npm run start:render
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: APP_NAME
+        value: JusticeLine Africa
+      - key: PORT
+        value: 10000
+      - key: API_PORT
+        value: 10000
+      - key: DATABASE_URL
+        fromDatabase:
+          name: justiceline-db
+          property: connectionString
+      - key: REDIS_OPTIONAL_IN_DEV
+        value: "true"
+      - key: ALLOW_VERCEL_PREVIEWS
+        value: "true"
+      # Replace with your actual Vercel URL after deploying apps/web on Vercel
+      - key: WEB_URL
+        value: https://justiceline-africa.vercel.app
+      - key: CORS_ORIGINS
+        value: https://justiceline-africa.vercel.app
+      - key: API_URL
+        value: https://justiceline-api.onrender.com
+      - key: OBJECT_STORAGE_MODE
+        value: local
+      - key: OBJECT_STORAGE_LOCAL_DIR
+        value: ./storage/local-vault
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_REFRESH_SECRET
+        generateValue: true
+      - key: SIGNED_URL_SECRET
+        generateValue: true
+      # 64-char hex key for AES-256-GCM encryption (replace with your own 64 hex chars in Render dashboard)
+      - key: FILE_ENCRYPTION_KEY
+        generateValue: true
+      - key: JWT_EXPIRES_IN
+        value: 8h
+      - key: JWT_REFRESH_EXPIRES_IN
+        value: 7d
+      # Production safety: keep ALLOW_DEV_SEED=false after initial bootstrap
+      - key: ALLOW_DEV_SEED
+        value: "false"

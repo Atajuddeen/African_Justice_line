@@ -107,4 +107,28 @@ export class TerritoryController {
   listRoles() {
     return this.territoryService.listRoles();
   }
+
+  @ApiBearerAuth()
+  @RequirePermissions(PermissionCode.ROLE_ASSIGN_SUBORDINATE)
+  @Get('users')
+  listUsers(@CurrentUser() user: AuthUserContext) {
+    return this.territoryService.listUsersForAdmin(user);
+  }
+
+  @Public()
+  @Get('countries/:countryId/onboarding')
+  getOnboarding(@Param('countryId') countryId: string) {
+    return this.territoryService.getCountryOnboarding(countryId);
+  }
+
+  @ApiBearerAuth()
+  @RequirePermissions(PermissionCode.COUNTRY_MANAGE)
+  @Patch('countries/:countryId/onboarding')
+  updateOnboarding(
+    @CurrentUser() user: AuthUserContext,
+    @Param('countryId') countryId: string,
+    @Body() body: any,
+  ) {
+    return this.territoryService.updateCountryOnboarding(user, countryId, body);
+  }
 }

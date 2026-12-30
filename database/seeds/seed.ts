@@ -2,7 +2,7 @@ import * as crypto from 'node:crypto';
 import * as path from 'node:path';
 import * as dotenv from 'dotenv';
 import { PrismaClient } from '@prisma/client';
-import { PermissionCode, RoleCode } from '../../packages/contracts/src/index';
+import { PermissionCode, RoleCode } from '@justiceline/contracts';
 
 dotenv.config({ path: path.resolve(process.cwd(), '.env') });
 
@@ -683,6 +683,15 @@ async function main() {
     scopeLevel: 'COUNTRY',
   });
 
+  await ensureUser({
+    email: 'safeguarding.officer@justiceline.local',
+    phone: '+2348000000014',
+    fullName: 'Child Safeguarding Officer (Dev)',
+    role: RoleCode.SAFEGUARDING_OFFICER,
+    countryId: nigeria.id,
+    scopeLevel: 'COUNTRY',
+  });
+
   const citizen1 = await ensureUser({
     email: 'citizen.test@justiceline.local',
     phone: '+2348000000010',
@@ -999,6 +1008,108 @@ async function main() {
       create: { ...p, lastCheckedAt: new Date() },
     });
   }
+
+  // 10. Verified Referral Organisations (Clearly labelled TEST DATA) & Country Onboarding Checklists
+  const existingOrgCount = await prisma.referralOrganisation.count();
+  if (existingOrgCount === 0) {
+    await prisma.referralOrganisation.createMany({
+      data: [
+        {
+          countryId: nigeria.id,
+          divisionId: katsinaState.id,
+          name: 'Nigeria Legal Aid Network (TEST DATA)',
+          serviceCategory: 'LEGAL_AID',
+          locationLabel: 'Katsina State & Federal Capital Territory, Nigeria',
+          officialContact: {
+            email: 'legalaid.test@example.org',
+            phone: '+234-800-000-0101 (Test)',
+            website: 'https://example.org/legal-aid-test',
+          },
+          servicesDescription:
+            '[TEST DATA] Free legal representation and rights advice for indigent citizens. Replace with verified official partner directory records before launch.',
+          supportedLanguages: ['en', 'ha'],
+          verificationStatus: 'VERIFIED',
+          verifiedAt: new Date(),
+          verificationEvidence: 'Development test seed — verify real partner MOU before production.',
+          lastReviewedAt: new Date(),
+          isTestData: true,
+        },
+        {
+          countryId: nigeria.id,
+          divisionId: katsinaState.id,
+          name: 'SafeChild Africa Protection Desk (TEST DATA)',
+          serviceCategory: 'CHILD_PROTECTION',
+          locationLabel: 'Nigeria — National & Katsina State Desk',
+          officialContact: {
+            email: 'childprotection.test@example.org',
+            helpline: '112 / National Emergency (Test Placeholder)',
+            website: 'https://example.org/child-protection-test',
+          },
+          servicesDescription:
+            '[TEST DATA] Child protection casework, family/guardian support, digital safety counselling, and safe referral coordination.',
+          supportedLanguages: ['en', 'ha', 'yo', 'ig'],
+          verificationStatus: 'VERIFIED',
+          verifiedAt: new Date(),
+          verificationEvidence: 'Development test seed — verify official child-protection accreditation before production.',
+          lastReviewedAt: new Date(),
+          isTestData: true,
+        },
+        {
+          countryId: nigeria.id,
+          name: 'Citizens Rights & Accountability Initiative (TEST DATA)',
+          serviceCategory: 'HUMAN_RIGHTS',
+          locationLabel: 'Lagos & Abuja, Nigeria',
+          officialContact: {
+            email: 'humanrights.test@example.org',
+            website: 'https://example.org/human-rights-test',
+          },
+          servicesDescription:
+            '[TEST DATA] Independent human rights documentation, unlawful detention monitoring, and public-interest referrals.',
+          supportedLanguages: ['en', 'yo', 'ig', 'pcm'],
+          verificationStatus: 'PENDING_VERIFICATION',
+          isTestData: true,
+        },
+      ],
+    });
+  }
+
+  await prisma.countryOnboardingChecklist.upsert({
+    where: { countryId: nigeria.id },
+    update: {},
+    create: {
+      countryId: nigeria.id,
+      legalSourcesVerified: false,
+      serviceDirectoriesVerified: false,
+      childProtectionOrgsVerified: false,
+      emergencyContactsVerified: true,
+      languagesValidated: false,
+      privacyRequirementsReviewed: true,
+      emergencyContactsJson: {
+        nationalEmergency: '112 (Nigeria National Emergency Number)',
+        note: 'JusticeLine Africa is NOT an emergency dispatch service. Always call 112 or local emergency responders in immediate physical danger.',
+      },
+      privacyNotes: 'Nigeria Data Protection Act (NDPA) alignment review required before public production launch.',
+      operationalApproved: false,
+    },
+  });
+
+  await prisma.countryOnboardingChecklist.upsert({
+    where: { countryId: ghana.id },
+    update: {},
+    create: {
+      countryId: ghana.id,
+      legalSourcesVerified: false,
+      serviceDirectoriesVerified: false,
+      childProtectionOrgsVerified: false,
+      emergencyContactsVerified: false,
+      languagesValidated: false,
+      privacyRequirementsReviewed: false,
+      emergencyContactsJson: {
+        nationalEmergency: '112 / 999 (Verify official Ghana emergency numbers before launch)',
+      },
+      operationalApproved: false,
+    },
+  });
 
   console.log('[Seed] JusticeLine Africa development database seeded successfully.');
   console.log(`[Seed] Countries: Nigeria (Katsina State/LGA/City, Lagos State/Ikeja), Ghana (Greater Accra)`);

@@ -1,0 +1,10 @@
+{
+  "name": "JusticeLine Africa",
+  "short_name": "JusticeLine",
+  "description": "AI-Powered Access to Justice, Child Protection & Safe Legal Assistance Across Africa",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0a291f",
+  "theme_color": "#134e3a",
+  "icons": []
+}

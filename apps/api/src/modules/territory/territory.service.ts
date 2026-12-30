@@ -254,4 +254,117 @@ export class TerritoryService {
       include: { _count: { select: { rolePermissions: true, userAssignments: true } } },
     });
   }
+
+  async listUsersForAdmin(actor: AuthUserContext) {
+    const isGlobal = this.territoryAccess.isGlobalAdmin(actor);
+    const countryIds = actor.territories.map((t) => t.countryId);
+
+    return this.prisma.user.findMany({
+      where: isGlobal
+        ? {}
+        : {
+            OR: [
+              { profile: { countryId: { in: countryIds } } },
+              { territoryAssignments: { some: { countryId: { in: countryIds } } } },
+            ],
+          },
+      select: {
+        id: true,
+        email: true,
+        phone: true,
+        status: true,
+        mfaEnabled: true,
+        isTestAccount: true,
+        profile: { select: { fullName: true, countryId: true } },
+        roleAssignments: {
+          where: { status: 'ACTIVE' },
+          include: { role: { select: { code: true, name: true } } },
+        },
+        territoryAssignments: {
+          where: { status: 'ACTIVE' },
+          include: {
+            country: { select: { name: true } },
+            division: { select: { displayName: true } },
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+    });
+  }
+
+  async getCountryOnboarding(countryId: string) {
+    const checklist = await this.prisma.countryOnboardingChecklist.findUnique({
+      where: { countryId },
+      include: { country: { select: { id: true, name: true, isoCode: true, status: true } } },
+    });
+    if (!checklist) {
+      return this.prisma.countryOnboardingChecklist.create({
+        data: { countryId },
+        include: { country: { select: { id: true, name: true, isoCode: true, status: true } } },
+      });
+    }
+    return checklist;
+  }
+
+  async updateCountryOnboarding(
+    actor: AuthUserContext,
+    countryId: string,
+    dto: {
+      legalSourcesVerified?: boolean;
+      serviceDirectoriesVerified?: boolean;
+      childProtectionOrgsVerified?: boolean;
+      emergencyContactsVerified?: boolean;
+      languagesValidated?: boolean;
+      privacyRequirementsReviewed?: boolean;
+      privacyNotes?: string;
+      operationalApproved?: boolean;
+    },
+  ) {
+    const current = await this.getCountryOnboarding(countryId);
+    const merged = {
+      legalSourcesVerified: dto.legalSourcesVerified ?? current.legalSourcesVerified,
+      serviceDirectoriesVerified: dto.serviceDirectoriesVerified ?? current.serviceDirectoriesVerified,
+      childProtectionOrgsVerified: dto.childProtectionOrgsVerified ?? current.childProtectionOrgsVerified,
+      emergencyContactsVerified: dto.emergencyContactsVerified ?? current.emergencyContactsVerified,
+      languagesValidated: dto.languagesValidated ?? current.languagesValidated,
+      privacyRequirementsReviewed: dto.privacyRequirementsReviewed ?? current.privacyRequirementsReviewed,
+    };
+
+    if (dto.operationalApproved === true) {
+      const allReady = Object.values(merged).every(Boolean);
+      if (!allReady) {
+        throw new BadRequestException(
+          'Country onboarding gate: cannot mark country operational until legal sources, service directories, child-protection organisations, emergency contacts, languages, and privacy requirements are all verified.',
+        );
+      }
+    }
+
+    const updated = await this.prisma.countryOnboardingChecklist.update({
+      where: { countryId },
+      data: {
+        ...merged,
+        ...(dto.privacyNotes !== undefined ? { privacyNotes: dto.privacyNotes } : {}),
+        ...(dto.operationalApproved !== undefined
+          ? {
+              operationalApproved: dto.operationalApproved,
+              approvedById: dto.operationalApproved ? actor.userId : null,
+              approvedAt: dto.operationalApproved ? new Date() : null,
+            }
+          : {}),
+      },
+    });
+
+    await this.audit.log({
+      actorId: actor.userId,
+      actorRoles: actor.roles,
+      countryId,
+      action: 'COUNTRY_ONBOARDING_UPDATED',
+      resourceType: 'COUNTRY_ONBOARDING',
+      resourceId: updated.id,
+      metadata: { operationalApproved: updated.operationalApproved },
+    });
+
+    return updated;
+  }
 }

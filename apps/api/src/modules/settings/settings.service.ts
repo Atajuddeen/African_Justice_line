@@ -20,12 +20,14 @@ export interface ProviderDefinition {
 }
 
 export const PROVIDER_CATALOG: ProviderDefinition[] = [
+  // ===================== AI PROVIDERS (AUTO-FAILOVER BY PRIORITY) =====================
   {
     providerKey: 'GROQ',
-    displayName: 'Groq AI Reasoning API',
-    description: 'Primary LLM provider for grounded legal information, rights analysis, and research.',
+    displayName: 'Groq AI (Priority 1 Default)',
+    description: 'Ultra-fast LLM reasoning provider. Automatically fails over to Gemini/OpenAI/Anthropic if unavailable.',
     fields: [
       { key: 'enabled', label: 'Enable Groq Provider', type: 'boolean', defaultValue: true },
+      { key: 'priority', label: 'Failover Priority (1 = Primary)', type: 'number', defaultValue: 1 },
       { key: 'apiKey', label: 'Groq API Key', type: 'secret', placeholder: 'gsk_...' },
       { key: 'model', label: 'Model ID', type: 'text', defaultValue: 'llama-3.3-70b-versatile', placeholder: 'llama-3.3-70b-versatile' },
       { key: 'timeoutMs', label: 'Request Timeout (ms)', type: 'number', defaultValue: 20000 },
@@ -33,16 +35,125 @@ export const PROVIDER_CATALOG: ProviderDefinition[] = [
     ],
   },
   {
+    providerKey: 'GEMINI_AI',
+    displayName: 'Google Gemini AI (Priority 2 Failover)',
+    description: 'Google Gemini API for legal reasoning, multilingual support, and automatic AI failover.',
+    fields: [
+      { key: 'enabled', label: 'Enable Google Gemini AI', type: 'boolean', defaultValue: true },
+      { key: 'priority', label: 'Failover Priority (1 = Primary)', type: 'number', defaultValue: 2 },
+      { key: 'apiKey', label: 'Gemini API Key', type: 'secret', placeholder: 'AIza...' },
+      { key: 'model', label: 'Gemini Model', type: 'text', defaultValue: 'gemini-2.5-flash', placeholder: 'gemini-2.5-flash' },
+      { key: 'timeoutMs', label: 'Request Timeout (ms)', type: 'number', defaultValue: 20000 },
+    ],
+  },
+  {
+    providerKey: 'OPENAI_AI',
+    displayName: 'OpenAI GPT API (Priority 3 Failover)',
+    description: 'OpenAI Chat Completions API as automatic failover when primary AI providers are unavailable.',
+    fields: [
+      { key: 'enabled', label: 'Enable OpenAI API', type: 'boolean', defaultValue: true },
+      { key: 'priority', label: 'Failover Priority (1 = Primary)', type: 'number', defaultValue: 3 },
+      { key: 'apiKey', label: 'OpenAI API Key', type: 'secret', placeholder: 'sk-...' },
+      { key: 'model', label: 'OpenAI Model', type: 'text', defaultValue: 'gpt-4o-mini', placeholder: 'gpt-4o-mini' },
+      { key: 'timeoutMs', label: 'Request Timeout (ms)', type: 'number', defaultValue: 20000 },
+    ],
+  },
+  {
+    providerKey: 'ANTHROPIC_AI',
+    displayName: 'Anthropic Claude API (Priority 4 Failover)',
+    description: 'Anthropic Claude Messages API as automatic failover for high-reliability legal reasoning.',
+    fields: [
+      { key: 'enabled', label: 'Enable Anthropic Claude', type: 'boolean', defaultValue: true },
+      { key: 'priority', label: 'Failover Priority (1 = Primary)', type: 'number', defaultValue: 4 },
+      { key: 'apiKey', label: 'Anthropic API Key', type: 'secret', placeholder: 'sk-ant-...' },
+      { key: 'model', label: 'Claude Model', type: 'text', defaultValue: 'claude-3-5-sonnet-latest', placeholder: 'claude-3-5-sonnet-latest' },
+      { key: 'timeoutMs', label: 'Request Timeout (ms)', type: 'number', defaultValue: 20000 },
+    ],
+  },
+
+  // ===================== MULTI-REGION VOICE PROVIDERS (AUTO-FAILOVER & CONTINUITY) =====================
+  {
+    providerKey: 'VOICEBIP_VOICE',
+    displayName: '1. Voicebip (Nigeria Native +234 AI Voice)',
+    description: 'Lagos-based carrier-grade Nigerian +234 voice infrastructure (MTN/Glo/Airtel/9mobile routing, Hausa/Yoruba/Igbo/Pidgin, Naira billing).',
+    fields: [
+      { key: 'enabled', label: 'Enable Voicebip', type: 'boolean', defaultValue: true },
+      { key: 'priority', label: 'Voice Failover Priority (1 = Primary)', type: 'number', defaultValue: 1 },
+      { key: 'apiKey', label: 'Voicebip API Key', type: 'secret', placeholder: 'vb_...' },
+      { key: 'apiBaseUrl', label: 'Voicebip API Base URL', type: 'text', defaultValue: 'https://api.voicebip.com/v1', placeholder: 'https://api.voicebip.com/v1' },
+      { key: 'nigeriaNumber', label: 'Nigeria Dial-In Number (+234)', type: 'text', placeholder: '+234...' },
+      { key: 'humanEscalationNumber', label: 'Human Officer Transfer Number', type: 'text', placeholder: '+234...' },
+    ],
+  },
+  {
+    providerKey: 'AFRICAS_TALKING_VOICE',
+    displayName: "2. Africa's Talking Voice (Pan-African +234 / +233 / +254)",
+    description: 'Native African regional telephone helpline numbers (Nigeria, Ghana, Kenya, Uganda, South Africa) — works on any basic phone with zero internet.',
+    fields: [
+      { key: 'enabled', label: "Enable Africa's Talking Voice", type: 'boolean', defaultValue: true },
+      { key: 'priority', label: 'Voice Failover Priority', type: 'number', defaultValue: 2 },
+      { key: 'username', label: "Africa's Talking Username", type: 'text', placeholder: 'sandbox or production username' },
+      { key: 'apiKey', label: "Africa's Talking API Key", type: 'secret', placeholder: 'atsk_...' },
+      { key: 'nigeriaNumber', label: 'Nigeria Helpline Number (+234)', type: 'text', placeholder: '+234...' },
+      { key: 'ghanaNumber', label: 'Ghana Helpline Number (+233)', type: 'text', placeholder: '+233...' },
+      { key: 'kenyaNumber', label: 'Kenya Helpline Number (+254)', type: 'text', placeholder: '+254...' },
+      { key: 'childProtectionNumber', label: 'Dedicated Child Protection Helpline (Optional)', type: 'text', placeholder: '+234...' },
+      { key: 'humanEscalationNumber', label: 'Human Officer Transfer Number (Optional)', type: 'text', placeholder: '+234...' },
+    ],
+  },
+  {
+    providerKey: 'NINEBITS_VOICE',
+    displayName: '3. 9bits Technologies (Nigeria / West Africa CPaaS)',
+    description: 'Lagos-based CPaaS supporting Voice/IVR, SIP trunking, WhatsApp, and direct West African carrier routes.',
+    fields: [
+      { key: 'enabled', label: 'Enable 9bits Technologies Voice', type: 'boolean', defaultValue: true },
+      { key: 'priority', label: 'Voice Failover Priority', type: 'number', defaultValue: 3 },
+      { key: 'apiKey', label: '9bits API Key', type: 'secret', placeholder: '9bits API key' },
+      { key: 'apiBaseUrl', label: '9bits API Base URL', type: 'text', defaultValue: 'https://api.9bits.net/v1', placeholder: 'https://api.9bits.net/v1' },
+      { key: 'nigeriaNumber', label: 'Nigeria / West Africa Number (+234)', type: 'text', placeholder: '+234...' },
+      { key: 'humanEscalationNumber', label: 'Human Officer Transfer Number', type: 'text', placeholder: '+234...' },
+    ],
+  },
+  {
+    providerKey: 'INFOBIP_VOICE',
+    displayName: '4. Infobip Voice (Global & Enterprise Africa)',
+    description: 'Enterprise Calls API, IVR, and multi-region failover across Africa and global networks.',
+    fields: [
+      { key: 'enabled', label: 'Enable Infobip Voice', type: 'boolean', defaultValue: true },
+      { key: 'priority', label: 'Voice Failover Priority', type: 'number', defaultValue: 4 },
+      { key: 'baseUrl', label: 'Infobip Base URL', type: 'text', placeholder: 'https://xxxxx.api.infobip.com' },
+      { key: 'apiKey', label: 'Infobip API Key', type: 'secret', placeholder: 'Infobip API key' },
+      { key: 'phoneNumber', label: 'Infobip Dial-In Number', type: 'text', placeholder: '+234... or regional number' },
+      { key: 'humanEscalationNumber', label: 'Human Officer Transfer Number', type: 'text', placeholder: '+234...' },
+    ],
+  },
+  {
+    providerKey: 'VONAGE_VOICE',
+    displayName: '5. Vonage Voice API (Global NCCO Failover)',
+    description: 'Global NCCO JSON Voice API for international/multi-region failover (note: local +234 DID stock is more limited than Voicebip / Africa\'s Talking).',
+    fields: [
+      { key: 'enabled', label: 'Enable Vonage Voice', type: 'boolean', defaultValue: true },
+      { key: 'priority', label: 'Voice Failover Priority', type: 'number', defaultValue: 5 },
+      { key: 'applicationId', label: 'Vonage Application ID', type: 'text', placeholder: 'UUID...' },
+      { key: 'apiKey', label: 'Vonage API Key', type: 'text', placeholder: 'Vonage API Key' },
+      { key: 'apiSecret', label: 'Vonage API Secret', type: 'secret', placeholder: 'Vonage API Secret' },
+      { key: 'phoneNumber', label: 'Vonage Dial-In Number', type: 'text', placeholder: '+...' },
+      { key: 'humanEscalationNumber', label: 'Human Officer Transfer Number', type: 'text', placeholder: '+234...' },
+    ],
+  },
+  {
     providerKey: 'TWILIO_VOICE',
-    displayName: 'Twilio Programmable Voice',
-    description: 'Telephone intake, webhook signature verification, and isolated voice call sessions.',
+    displayName: '6. Twilio Programmable Voice (Optional Global Fallback)',
+    description: 'Optional global TwiML telephone intake, webhook signature verification, and isolated voice call sessions.',
     fields: [
       { key: 'enabled', label: 'Enable Twilio Voice', type: 'boolean', defaultValue: false },
+      { key: 'priority', label: 'Voice Failover Priority', type: 'number', defaultValue: 6 },
       { key: 'accountSid', label: 'Twilio Account SID', type: 'text', placeholder: 'AC...' },
       { key: 'authToken', label: 'Twilio Auth Token', type: 'secret', placeholder: 'Your Auth Token' },
-      { key: 'phoneNumber', label: 'Twilio Phone Number', type: 'text', placeholder: '+1... or verified number' },
-      { key: 'webhookBaseUrl', label: 'Public HTTPS Webhook URL', type: 'text', placeholder: 'https://api.yourdomain.org/api/v1/voice/twilio/webhook' },
-      { key: 'maxConcurrentCalls', label: 'Max Concurrent Calls', type: 'number', defaultValue: 25 },
+      { key: 'phoneNumber', label: 'Twilio Dial-In Number', type: 'text', placeholder: '+1... or verified number' },
+      { key: 'webhookBaseUrl', label: 'Public HTTPS Webhook Base URL', type: 'text', placeholder: 'https://api.yourdomain.org/api/v1/voice/twilio' },
+      { key: 'humanEscalationNumber', label: 'Human Safeguarding / Support Bridge Number (Optional)', type: 'text', placeholder: '+234...' },
+      { key: 'maxConcurrentCalls', label: 'Max Concurrent Calls (1000+ supported)', type: 'number', defaultValue: 1500 },
       { key: 'recordingDefault', label: 'Default Call Recording (Keep OFF)', type: 'boolean', defaultValue: false },
     ],
   },
@@ -134,7 +245,7 @@ export const DEFAULT_SYSTEM_SETTINGS: Record<
 
   // Voice & Communications
   'voice.recordingDisabledByDefault': { category: 'Voice & Communications', label: 'Call Recording Disabled by Default', type: 'boolean', value: true, description: 'Never record telephone calls without explicit disclosure and consent.' },
-  'voice.maxConcurrentCalls': { category: 'Voice & Communications', label: 'Max Concurrent Voice Calls', type: 'number', value: 25, description: 'Back-pressure limit for concurrent active call sessions.' },
+  'voice.maxConcurrentCalls': { category: 'Voice & Communications', label: 'Max Concurrent Voice Calls (1,000+ Production Scale)', type: 'number', value: 1500, description: 'Per-cluster concurrent isolated call session limit (scale with Redis + multi-replica API in production).' },
   'voice.sessionExpiryMinutes': { category: 'Voice & Communications', label: 'Call Session Expiry (Minutes)', type: 'number', value: 30, description: 'Automatic expiry timeout for isolated call sessions.' },
 };
 
@@ -358,6 +469,57 @@ export class SettingsService {
             : `Groq API responded with HTTP ${res.status}. Check your API key.`;
         } catch (err: any) {
           message = `Network error contacting Groq API: ${err?.message || 'failed'}`;
+        }
+      }
+    } else if (providerKey === 'GEMINI_AI') {
+      const apiKey = decrypted?.apiKey;
+      if (!apiKey) {
+        message = 'Google Gemini API key is not configured yet.';
+      } else {
+        try {
+          const res = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
+          );
+          ok = res.ok;
+          message = res.ok
+            ? 'Google Gemini API key verified successfully (HTTP 200).'
+            : `Gemini API responded with HTTP ${res.status}. Check your API key.`;
+        } catch (err: any) {
+          message = `Network error contacting Gemini API: ${err?.message || 'failed'}`;
+        }
+      }
+    } else if (providerKey === 'OPENAI_AI') {
+      const apiKey = decrypted?.apiKey;
+      if (!apiKey) {
+        message = 'OpenAI API key is not configured yet.';
+      } else {
+        try {
+          const res = await fetch('https://api.openai.com/v1/models', {
+            headers: { Authorization: `Bearer ${apiKey}` },
+          });
+          ok = res.ok;
+          message = res.ok
+            ? 'OpenAI API key verified successfully (HTTP 200).'
+            : `OpenAI API responded with HTTP ${res.status}. Check your API key.`;
+        } catch (err: any) {
+          message = `Network error contacting OpenAI API: ${err?.message || 'failed'}`;
+        }
+      }
+    } else if (providerKey === 'ANTHROPIC_AI') {
+      const apiKey = decrypted?.apiKey;
+      if (!apiKey) {
+        message = 'Anthropic API key is not configured yet.';
+      } else {
+        try {
+          const res = await fetch('https://api.anthropic.com/v1/models', {
+            headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
+          });
+          ok = res.ok;
+          message = res.ok
+            ? 'Anthropic Claude API key verified successfully (HTTP 200).'
+            : `Anthropic API responded with HTTP ${res.status}. Check your API key.`;
+        } catch (err: any) {
+          message = `Network error contacting Anthropic API: ${err?.message || 'failed'}`;
         }
       }
     } else if (providerKey === 'TWILIO_VOICE') {

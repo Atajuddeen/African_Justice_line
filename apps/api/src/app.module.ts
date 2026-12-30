@@ -26,6 +26,14 @@ import { DashboardsController } from './modules/dashboards/dashboards.controller
 import { DashboardsService } from './modules/dashboards/dashboards.service';
 import { SettingsController } from './modules/settings/settings.controller';
 import { SettingsService } from './modules/settings/settings.service';
+import { ChildProtectionController } from './modules/child-protection/child-protection.controller';
+import { ChildProtectionService } from './modules/child-protection/child-protection.service';
+import { OrganisationsController } from './modules/organisations/organisations.controller';
+import { OrganisationsService } from './modules/organisations/organisations.service';
+import { ImpactController } from './modules/impact/impact.controller';
+import { ImpactService } from './modules/impact/impact.service';
+import { UssdController } from './modules/ussd/ussd.controller';
+import { UssdService } from './modules/ussd/ussd.service';
 
 const cfg = loadAppConfig();
 
@@ -49,6 +57,10 @@ const cfg = loadAppConfig();
     VoiceController,
     DashboardsController,
     SettingsController,
+    ChildProtectionController,
+    OrganisationsController,
+    ImpactController,
+    UssdController,
   ],
   providers: [
     PrismaService,
@@ -63,6 +75,10 @@ const cfg = loadAppConfig();
     VoiceService,
     DashboardsService,
     SettingsService,
+    ChildProtectionService,
+    OrganisationsService,
+    ImpactService,
+    UssdService,
     { provide: APP_GUARD, useClass: ThrottlerGuard },
     { provide: APP_GUARD, useClass: JwtRbacGuard },
   ],

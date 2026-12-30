@@ -28,18 +28,28 @@ export class HealthController {
       .catch(() => []);
 
     const statusByKey = new Map(providers.map((p) => [p.providerKey, p.status.toLowerCase()]));
+    const activeAi = ['GROQ', 'GEMINI_AI', 'OPENAI_AI', 'ANTHROPIC_AI'].find(
+      (k) => statusByKey.get(k) === 'configured',
+    );
+    const activeVoice = [
+      'VOICEBIP_VOICE',
+      'AFRICAS_TALKING_VOICE',
+      'NINEBITS_VOICE',
+      'INFOBIP_VOICE',
+      'VONAGE_VOICE',
+      'TWILIO_VOICE',
+    ].find((k) => statusByKey.get(k) === 'configured');
+
     const safeCfg = getSafeConfigSummary(config);
     const liveProviders = {
-      groq: statusByKey.get('GROQ') || (config.groq.configured ? 'configured' : 'unconfigured'),
-      twilio:
-        statusByKey.get('TWILIO_VOICE') ||
-        (config.twilio.configured ? 'configured' : 'unconfigured'),
+      groq: activeAi ? `configured (${activeAi})` : (config.groq.configured ? 'configured' : 'unconfigured'),
+      twilio: activeVoice ? `configured (${activeVoice})` : (config.twilio.configured ? 'configured' : 'unconfigured'),
       objectStorage:
         statusByKey.get('OBJECT_STORAGE') ||
         (config.storage.mode === 's3' && config.storage.accessKey
           ? 'configured'
           : 'local-encrypted-vault'),
-      translation: statusByKey.get('TRANSLATION') || 'unconfigured',
+      translation: statusByKey.get('TRANSLATION') || (activeAi ? `via ${activeAi}` : 'unconfigured'),
       emailSmtp: statusByKey.get('EMAIL_SMTP') || 'unconfigured',
       smsGateway: statusByKey.get('SMS_GATEWAY') || 'unconfigured',
     };

@@ -34,6 +34,9 @@ model Country {
   clientCases         ClientCase[]
   lawyers             Lawyer[]
   supportTickets      SupportTicket[]
+  referralOrganisations ReferralOrganisation[]
+  childProtectionCases  ChildProtectionCase[]
+  onboardingChecklist   CountryOnboardingChecklist?
 
   @@index([status])
   @@map("countries")
@@ -472,6 +475,7 @@ model ClientCase {
   status               String                  @default("NEW")
   closureReason        String?
   isTestRecord         Boolean                 @default(false)
+  dataClassification   String                  @default("CONFIDENTIAL_USER") // PUBLIC, INTERNAL_ADMIN, CONFIDENTIAL_USER, HIGHLY_SENSITIVE_SAFEGUARDING
   recoveryCodeHash     String?                 @db.VarChar(255)
   createdAt            DateTime                @default(now())
   updatedAt            DateTime                @updatedAt
@@ -1103,4 +1107,138 @@ model ProviderIntegration {
   updatedAt     DateTime  @updatedAt
 
   @@map("provider_integrations")
+}
+
+// ============================================================================
+// 7. SERVICE B: CHILD PROTECTION, VERIFIED ORGANISATIONS, ONBOARDING & IMPACT
+// ============================================================================
+
+model ReferralOrganisation {
+  id                   String    @id @default(cuid())
+  countryId            String
+  divisionId           String?
+  name                 String    @db.VarChar(220)
+  serviceCategory      String    @db.VarChar(60) // LEGAL_AID, CHILD_PROTECTION, HUMAN_RIGHTS, PUBLIC_INSTITUTION, APPROVED_REFERRAL
+  locationLabel        String    @db.VarChar(200)
+  officialContact      Json      // { email, phone, website, helpline } — official org contacts only
+  servicesDescription  String
+  supportedLanguages   String[]  @default(["en"])
+  verificationStatus   String    @default("PENDING_VERIFICATION") // PENDING_VERIFICATION, VERIFIED, REJECTED, SUSPENDED
+  verifiedAt           DateTime?
+  verifiedById         String?
+  verificationEvidence String?
+  lastReviewedAt       DateTime?
+  isTestData           Boolean   @default(false)
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  country              Country   @relation(fields: [countryId], references: [id])
+  childCasesReferred   ChildProtectionCase[]
+
+  @@index([countryId, serviceCategory, verificationStatus])
+  @@map("referral_organisations")
+}
+
+model ChildProtectionCase {
+  id                            String    @id @default(cuid())
+  safeguardingReference         String    @unique @db.VarChar(48) // e.g., JL-CP-NG-2026-000001
+  reporterUserId                String
+  countryId                     String
+  divisionId                    String?
+  jurisdictionLabel             String?   @db.VarChar(160)
+  triageLevel                   String    @db.VarChar(40) // GENERAL_INFO, NON_URGENT_CONCERN, SERIOUS_SAFEGUARDING, IMMEDIATE_DANGER
+  reporterType                  String    @default("TRUSTED_ADULT") // CHILD_YOUTH, PARENT_GUARDIAN, TRUSTED_ADULT, PROFESSIONAL
+  ageBracket                    String    @default("UNSPECIFIED") // UNDER_13, 13_TO_15, 16_TO_17, ADULT_ON_BEHALF, UNSPECIFIED
+  category                      String    @db.VarChar(80) // ONLINE_SAFETY, ABUSE_NEGLECT, EXPLOITATION, TRAFFICKING, DETENTION_MINOR, RIGHTS_EDUCATION
+  summary                       String
+  incidentPeriod                String?   @db.VarChar(120)
+  dataClassification            String    @default("HIGHLY_SENSITIVE_SAFEGUARDING")
+  emergencyWarningAcknowledged  Boolean   @default(true)
+  consentBasis                  String    @default("USER_CONSENT") // USER_CONSENT, SAFEGUARDING_OBLIGATION, GUARDIAN_CONSENT
+  requiresHumanEscalation       Boolean   @default(false)
+  humanEscalatedAt              DateTime?
+  assignedSafeguardingOfficerId String?
+  referralOrganisationId        String?
+  referralStatus                String    @default("NOT_REFERRED") // NOT_REFERRED, PENDING_ORG, ACCEPTED_BY_ORG, COMPLETED
+  followUpStatus                String    @default("PENDING") // PENDING, SCHEDULED, IN_PROGRESS, COMPLETED
+  resolutionStatus              String    @default("OPEN") // OPEN, HUMAN_REVIEW, REFERRED, RESOLVED_AFTER_HUMAN_REVIEW
+  retentionDeleteAfter          DateTime?
+  isTestRecord                  Boolean   @default(false)
+  createdAt                     DateTime  @default(now())
+  updatedAt                     DateTime  @updatedAt
+
+  country                       Country   @relation(fields: [countryId], references: [id])
+  referralOrganisation          ReferralOrganisation? @relation(fields: [referralOrganisationId], references: [id])
+  events                        ChildSafeguardingEvent[]
+  accessLogs                    ChildSafeguardingAccessLog[]
+
+  @@index([countryId, triageLevel, resolutionStatus])
+  @@index([reporterUserId])
+  @@map("child_protection_cases")
+}
+
+model ChildSafeguardingEvent {
+  id          String              @id @default(cuid())
+  childCaseId String
+  actorId     String?
+  eventType   String              @db.VarChar(60)
+  notes       String
+  createdAt   DateTime            @default(now())
+
+  childCase   ChildProtectionCase @relation(fields: [childCaseId], references: [id], onDelete: Cascade)
+
+  @@index([childCaseId, createdAt])
+  @@map("child_safeguarding_events")
+}
+
+model ChildSafeguardingAccessLog {
+  id          String              @id @default(cuid())
+  childCaseId String
+  userId      String
+  action      String              @db.VarChar(60)
+  outcome     String              @default("ALLOWED") // ALLOWED, DENIED
+  ipAddress   String?             @db.VarChar(64)
+  createdAt   DateTime            @default(now())
+
+  childCase   ChildProtectionCase @relation(fields: [childCaseId], references: [id], onDelete: Cascade)
+
+  @@index([childCaseId, createdAt])
+  @@map("child_safeguarding_access_logs")
+}
+
+model CountryOnboardingChecklist {
+  id                          String    @id @default(cuid())
+  countryId                   String    @unique
+  legalSourcesVerified        Boolean   @default(false)
+  serviceDirectoriesVerified  Boolean   @default(false)
+  childProtectionOrgsVerified Boolean   @default(false)
+  emergencyContactsVerified   Boolean   @default(false)
+  languagesValidated          Boolean   @default(false)
+  privacyRequirementsReviewed Boolean   @default(false)
+  emergencyContactsJson       Json?
+  privacyNotes                String?
+  operationalApproved         Boolean   @default(false)
+  approvedById                String?
+  approvedAt                  DateTime?
+  updatedAt                   DateTime  @updatedAt
+
+  country                     Country   @relation(fields: [countryId], references: [id], onDelete: Cascade)
+
+  @@map("country_onboarding_checklists")
+}
+
+model UserFeedbackSurvey {
+  id                 String   @id @default(cuid())
+  userId             String?
+  countryId          String?
+  serviceArea        String   @db.VarChar(40) // GENERAL_JUSTICE, CHILD_PROTECTION, LEGAL_RESEARCH
+  understandingScore Int      // 1-5
+  satisfactionScore  Int      // 1-5
+  accessibilityScore Int?     // 1-5
+  comment            String?
+  isTestRecord       Boolean  @default(false)
+  createdAt          DateTime @default(now())
+
+  @@index([serviceArea, createdAt])
+  @@map("user_feedback_surveys")
 }
