@@ -1,24 +1,23 @@
 import 'reflect-metadata';
-import express, { Request, Response } from 'express';
 import { NestFactory } from '@nestjs/core';
 import { ValidationPipe } from '@nestjs/common';
-import { ExpressAdapter } from '@nestjs/platform-express';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import helmet from 'helmet';
 import { loadAppConfig } from '@justiceline/config';
 import { AppModule } from '../dist/app.module';
 
-let cachedExpressApp: express.Express | null = null;
-let initPromise: Promise<express.Express> | null = null;
+type HttpHandler = (req: unknown, res: unknown) => unknown;
 
-async function bootstrapServerless(): Promise<express.Express> {
-  if (cachedExpressApp) return cachedExpressApp;
+let cachedHandler: HttpHandler | null = null;
+let initPromise: Promise<HttpHandler> | null = null;
+
+async function bootstrapServerless(): Promise<HttpHandler> {
+  if (cachedHandler) return cachedHandler;
   if (initPromise) return initPromise;
 
   initPromise = (async () => {
     const cfg = loadAppConfig();
-    const server = express();
-    const app = await NestFactory.create(AppModule, new ExpressAdapter(server), {
+    const app = await NestFactory.create(AppModule, {
       logger: ['error', 'warn', 'log'],
     });
 
@@ -61,14 +60,15 @@ async function bootstrapServerless(): Promise<express.Express> {
     SwaggerModule.setup('api/docs', app, document);
 
     await app.init();
-    cachedExpressApp = server;
-    return server;
+    const instance = app.getHttpAdapter().getInstance() as HttpHandler;
+    cachedHandler = instance;
+    return instance;
   })();
 
   return initPromise;
 }
 
-export default async function handler(req: Request, res: Response) {
+export default async function handler(req: unknown, res: unknown) {
   const server = await bootstrapServerless();
   return server(req, res);
 }
