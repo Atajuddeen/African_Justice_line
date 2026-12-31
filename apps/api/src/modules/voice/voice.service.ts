@@ -405,9 +405,31 @@ export class VoiceService {
     };
   }
 
+  private doesCaseRequireLawyer(summary?: string): { required: boolean; reason: string } {
+    const text = (summary || '').trim().toLowerCase();
+    // Explicit keypad-only Key 7 lawyer request (no casual text override)
+    if (!text) {
+      return { required: true, reason: 'Caller explicitly requested lawyer assistance via Key 7.' };
+    }
+    const LAWYER_NEEDED_REGEX =
+      /\b(rape|raped|raping|sexual|assault|defile|child|minor|abuse|abused|molest|arrest|arrested|detain|detained|detention|bail|police|torture|beat|beaten|violence|domestic|traffick|extort|extortion|bribe|court|charge|charged|criminal|summons|warrant|seizure|impound|evict|eviction|threat|kill|danger|emergency|urgent|rights|violation|lawyer|barrister|counsel|legal aid|human rights|harass|dismissal|unlawful)\b/i;
+    if (LAWYER_NEEDED_REGEX.test(text)) {
+      return {
+        required: true,
+        reason: 'Case involves a serious legal, safeguarding, or rights matter requiring a verified lawyer.',
+      };
+    }
+    return {
+      required: false,
+      reason:
+        'General legal information query — handled directly by JusticeLine AI without assigning or ringing a lawyer.',
+    };
+  }
+
   /**
    * Matches the nearest VERIFIED Lawyer + Human-Rights / Legal-Aid / Child-Protection Organisation
-   * in the caller's same area/state/country, records verbal/keypad consent, and creates a real referral.
+   * in the caller's same area/state/country, ONLY when the case genuinely requires a lawyer
+   * (e.g., rape, child abuse, arrest/detention, violence, rights violation, court/criminal matter).
    */
   async connectCallerToLocalLawyerAndHumanRights(params: {
     sessionId: string;
@@ -416,6 +438,21 @@ export class VoiceService {
   }) {
     const session = await this.prisma.callSession.findUnique({ where: { id: params.sessionId } });
     if (!session) return null;
+
+    const triage = this.doesCaseRequireLawyer(params.summary);
+    if (!triage.required) {
+      return {
+        callerIdCode: this.makeCallerIdCode(session.callerPhoneHash),
+        caseReference: '',
+        referralId: null,
+        lawyerRequired: false,
+        triageReason: triage.reason,
+        isAvailableNow: false,
+        bridgePhone: null,
+        matchedLawyer: null,
+        matchedHumanRightsOrgs: [],
+      };
+    }
 
     const country =
       (session.countryId
@@ -595,6 +632,8 @@ export class VoiceService {
       callerIdCode,
       caseReference,
       referralId,
+      lawyerRequired: true,
+      triageReason: triage.reason,
       isAvailableNow,
       // Server-side call-bridging target ONLY (never spoken aloud to caller to protect lawyer privacy)
       bridgePhone,
@@ -1000,6 +1039,17 @@ export class VoiceService {
         areaHint: speech || undefined,
         summary: speech || `Offline phone caller pressed Key 7 on ${providerKey} for local lawyer & human rights connection.`,
       });
+      if (matched && matched.lawyerRequired === false) {
+        return {
+          provider: providerKey,
+          internalSessionId: session.internalSessionId,
+          callerIdCode: matched.callerIdCode,
+          lawyerRequired: false,
+          action: 'AI_HANDLED',
+          transferTo: null,
+          say: 'This looks like a general legal information question that JusticeLine AI can answer immediately without connecting a lawyer. Please ask your question or press 7 again if you are facing rape, abuse, arrest, detention, or another serious legal issue.',
+        };
+      }
       const lawyerMsg = matched?.matchedLawyer
         ? `Matched local verified lawyer: ${matched.matchedLawyer.fullLegalName} (${matched.matchedLawyer.area}).`
         : 'Queued for nearest verified lawyer.';
