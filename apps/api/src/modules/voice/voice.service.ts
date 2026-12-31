@@ -1146,18 +1146,176 @@ export class VoiceService {
 
   /**
    * Vonage Voice API NCCO (Nexmo Call Control Objects) JSON Webhook
+   * Supports multi-turn speech recognition, DTMF keypad, and Lawyer Research / Evidence Prep mode.
    */
-  async handleVonageWebhook(body: { uuid?: string; from?: string; dtmf?: string; speech?: string }) {
+  async handleVonageWebhook(
+    body: {
+      uuid?: string;
+      conversation_uuid?: string;
+      from?: string;
+      to?: string;
+      dtmf?: string | { digits?: string };
+      speech?: string | { results?: Array<{ text?: string }> };
+      status?: string;
+    },
+    mode?: string,
+    lang?: string,
+  ) {
+    // Ignore status-only event callbacks (started, ringing, answered, completed) without breaking NCCO
+    if (body.status && !body.dtmf && !body.speech) {
+      return { ok: true, event: body.status };
+    }
+
+    const extractedDtmf =
+      typeof body.dtmf === 'string' ? body.dtmf : body.dtmf?.digits || undefined;
+    const extractedSpeech =
+      typeof body.speech === 'string'
+        ? body.speech
+        : body.speech?.results?.[0]?.text || undefined;
+
+    const callerNum = body.from || body.to;
     const res = await this.handleRegionalJsonVoiceWebhook('VONAGE_VOICE', {
-      callId: body.uuid ? `VONAGE_${body.uuid}` : undefined,
-      from: body.from,
-      digits: body.dtmf,
-      speech: body.speech,
+      callId: body.uuid || body.conversation_uuid ? `VONAGE_${body.uuid || body.conversation_uuid}` : undefined,
+      from: callerNum,
+      digits: extractedDtmf,
+      speech: extractedSpeech,
     });
-    return [
-      { action: 'talk', text: res.say, bargeIn: true },
-      { action: 'input', type: ['dtmf', 'speech'], maxDigits: 1, timeOut: 7 },
+
+    const cfg = loadAppConfig();
+    const webhookUrl = `${cfg.apiUrl.replace(/\/+$/, '')}/api/v1/voice/vonage/webhook${
+      mode || lang
+        ? `?mode=${encodeURIComponent(mode || 'CITIZEN_ASSIST')}&lang=${encodeURIComponent(lang || 'en')}`
+        : ''
+    }`;
+
+    const isInitialGreeting = !extractedDtmf && !extractedSpeech;
+    const spokenText =
+      isInitialGreeting && (mode === 'LAWYER_RESEARCH' || mode === 'EVIDENCE_PREP')
+        ? 'Welcome to JusticeLine Africa Lawyer Research and Evidence Assistant. Speak your legal research question, statutory penalty check, or evidence question after the beep, and our verified Nigerian statutory AI will answer you live.'
+        : res.say;
+
+    const ncco: Array<Record<string, unknown>> = [
+      { action: 'talk', text: spokenText, bargeIn: true },
     ];
+
+    if ((res as any).action === 'BRIDGE_CALL' && (res as any).transferTo) {
+      ncco.push({
+        action: 'connect',
+        endpoint: [{ type: 'phone', number: String((res as any).transferTo).replace(/^\+/, '') }],
+      });
+      return ncco;
+    }
+
+    ncco.push({
+      action: 'input',
+      type: ['dtmf', 'speech'],
+      eventUrl: [webhookUrl],
+      eventMethod: 'POST',
+      dtmf: { maxDigits: 1, timeOut: 6 },
+      speech: {
+        language: lang === 'fr' ? 'fr-FR' : 'en-NG',
+        endOnSilence: 2,
+        maxDuration: 15,
+      },
+    });
+    return ncco;
+  }
+
+  /**
+   * Admin-Only Live Outbound AI Phone Call via Vonage (RS256 JWT signed from encrypted Neon Postgres key).
+   * Lets an authorised admin or verified lawyer test live voice AI research, evidence prep, or citizen triage
+   * directly on their own phone without exposing outbound calling to the public.
+   */
+  async initiateAdminOutboundAiCall(
+    actor: { userId?: string; roles?: string[] } | undefined,
+    dto: {
+      phoneNumber: string;
+      mode?: 'LAWYER_RESEARCH' | 'EVIDENCE_PREP' | 'CITIZEN_ASSIST';
+      language?: string;
+    },
+  ) {
+    const rawNum = (dto.phoneNumber || '').trim();
+    if (!rawNum) {
+      throw new BadRequestException('Target phone number is required (e.g., +2348069056081).');
+    }
+    const normalized = normalizeAfricanPhone(rawNum);
+    const digitsOnly = normalized.replace(/^\+/, '');
+
+    const vg = await this.settings.getDecryptedProviderConfig('VONAGE_VOICE');
+    if (!vg?.applicationId || !vg?.privateKey) {
+      throw new BadRequestException(
+        'Vonage Voice Application ID and Private Key (PEM) must be configured in Master Admin -> APIs & Keys -> Vonage Voice.',
+      );
+    }
+
+    const now = Math.floor(Date.now() / 1000);
+    const b64u = (s: string) => Buffer.from(s).toString('base64url');
+    const header = b64u(JSON.stringify({ typ: 'JWT', alg: 'RS256' }));
+    const payload = b64u(
+      JSON.stringify({
+        application_id: String(vg.applicationId).trim(),
+        iat: now,
+        exp: now + 900,
+        jti: crypto.randomUUID(),
+      }),
+    );
+    const pem = String(vg.privateKey).replace(/\\n/g, '\n').trim();
+    const signature = crypto
+      .sign('RSA-SHA256', Buffer.from(`${header}.${payload}`), pem)
+      .toString('base64url');
+    const jwt = `${header}.${payload}.${signature}`;
+
+    const cfg = loadAppConfig();
+    const mode = dto.mode || 'LAWYER_RESEARCH';
+    const lang = dto.language || 'en';
+    const webhookUrl = `${cfg.apiUrl.replace(/\/+$/, '')}/api/v1/voice/vonage/webhook?mode=${encodeURIComponent(mode)}&lang=${encodeURIComponent(lang)}`;
+    const fromDigits = (vg.phoneNumber ? normalizeAfricanPhone(String(vg.phoneNumber)) : '12345678901').replace(/^\+/, '');
+
+    const callRes = await fetch('https://api.nexmo.com/v1/calls', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${jwt}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        to: [{ type: 'phone', number: digitsOnly }],
+        from: { type: 'phone', number: fromDigits },
+        answer_url: [webhookUrl],
+        answer_method: 'POST',
+        event_url: [webhookUrl],
+        event_method: 'POST',
+      }),
+    });
+
+    const data = (await callRes.json().catch(() => ({}))) as Record<string, any>;
+    if (!callRes.ok) {
+      throw new BadRequestException(
+        `Vonage call failed (HTTP ${callRes.status}): ${data?.title || data?.detail || JSON.stringify(data)}`,
+      );
+    }
+
+    await this.prisma.auditLog.create({
+      data: {
+        actorId: actor?.userId || null,
+        actorRoles: actor?.roles || [],
+        action: 'ADMIN_OUTBOUND_AI_CALL_TRIGGERED',
+        resourceType: 'CALL_SESSION',
+        resourceId: data.uuid || 'vonage',
+        metadata: { mode, lang, provider: 'VONAGE_VOICE', status: data.status },
+      },
+    });
+
+    return {
+      ok: true,
+      provider: 'VONAGE_VOICE',
+      status: data.status || 'started',
+      callUuid: data.uuid,
+      conversationUuid: data.conversation_uuid,
+      to: normalized,
+      mode,
+      language: lang,
+      message: `Live AI voice call initiated to ${normalized} (${mode}). Answer your phone to speak directly with JusticeLine AI.`,
+    };
   }
 
   // ==========================================================================

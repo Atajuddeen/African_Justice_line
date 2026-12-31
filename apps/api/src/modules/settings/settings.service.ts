@@ -165,6 +165,7 @@ export const PROVIDER_CATALOG: ProviderDefinition[] = [
       { key: 'applicationId', label: 'Vonage Application ID', type: 'text', placeholder: 'UUID...' },
       { key: 'apiKey', label: 'Vonage API Key', type: 'text', placeholder: 'Vonage API Key' },
       { key: 'apiSecret', label: 'Vonage API Secret', type: 'secret', placeholder: 'Vonage API Secret' },
+      { key: 'privateKey', label: 'Vonage Application Private Key (PEM)', type: 'secret', placeholder: '-----BEGIN PRIVATE KEY-----...' },
       { key: 'phoneNumber', label: 'Vonage Dial-In Number', type: 'text', placeholder: '+...' },
       { key: 'humanEscalationNumber', label: 'Human Officer Transfer Number', type: 'text', placeholder: '+234...' },
     ],

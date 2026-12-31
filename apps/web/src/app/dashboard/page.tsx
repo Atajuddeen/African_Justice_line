@@ -146,6 +146,11 @@ export default function DashboardPage() {
     currencyCode: '',
   });
   const [simSession, setSimSession] = useState<any>(null);
+  const [outboundPhone, setOutboundPhone] = useState('+2348069056081');
+  const [outboundMode, setOutboundMode] = useState<'LAWYER_RESEARCH' | 'EVIDENCE_PREP' | 'CITIZEN_ASSIST'>('LAWYER_RESEARCH');
+  const [outboundLang, setOutboundLang] = useState('en');
+  const [outboundCalling, setOutboundCalling] = useState(false);
+  const [outboundResult, setOutboundResult] = useState<any>(null);
   const [simUtterance, setSimUtterance] = useState('');
   const [simReply, setSimReply] = useState<any>(null);
   const [simTranscript, setSimTranscript] = useState<Array<{ speaker: string; messageId?: string; text: string }>>([]);
@@ -513,6 +518,30 @@ export default function DashboardPage() {
       loadInitial();
     } catch (err: any) {
       setError(err.message);
+    }
+  }
+
+  async function handleTriggerOutboundAiCall(e: React.FormEvent) {
+    e.preventDefault();
+    setError('');
+    setNotice('');
+    setOutboundResult(null);
+    setOutboundCalling(true);
+    try {
+      const res = await apiFetch('/voice/admin/outbound-call', {
+        method: 'POST',
+        body: JSON.stringify({
+          phoneNumber: outboundPhone,
+          mode: outboundMode,
+          language: outboundLang,
+        }),
+      });
+      setOutboundResult(res);
+      setNotice(res.message || `Live AI phone call started to ${outboundPhone}.`);
+    } catch (err: any) {
+      setError(err.message || 'Failed to start live AI phone call.');
+    } finally {
+      setOutboundCalling(false);
     }
   }
 
@@ -1829,6 +1858,96 @@ export default function DashboardPage() {
           {/* ==================== VOICE CALL SIMULATOR ==================== */}
           {nav === 'voice' && (
             <div className="space-y-5">
+              {/* Admin-Only Live Outbound AI Phone Call (Vonage) */}
+              {(isMasterAdmin || (me.permissions || []).includes('CALL_MANAGE')) && (
+                <div className="rounded-2xl border border-emerald-200 bg-white p-6 shadow-sm">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-bold text-emerald-800 ring-1 ring-emerald-200">
+                        <PhoneCall className="h-3 w-3" /> Admin &amp; Lawyer Live Phone AI
+                      </span>
+                      <h2 className="mt-2 text-base font-bold text-slate-900">
+                        Call My Phone — Live AI Voice, Lawyer Research &amp; Evidence Assistant
+                      </h2>
+                      <p className="mt-1 text-xs text-slate-600">
+                        Triggers a real live phone call to your verified handset via Vonage Voice connected
+                        directly to JusticeLine AI (NVIDIA Nemotron 3.5 Super VL + Groq + Gemini) grounded in
+                        your 14 verified Nigerian statutes. Only authorised administrators can place outbound calls.
+                      </p>
+                    </div>
+                  </div>
+
+                  <form
+                    onSubmit={handleTriggerOutboundAiCall}
+                    className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4"
+                  >
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700">
+                        Phone Number (E.164 or Local)
+                      </label>
+                      <input
+                        type="tel"
+                        required
+                        value={outboundPhone}
+                        onChange={(e) => setOutboundPhone(e.target.value)}
+                        placeholder="+2348069056081"
+                        className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700">
+                        AI Assistant Mode
+                      </label>
+                      <select
+                        value={outboundMode}
+                        onChange={(e) =>
+                          setOutboundMode(e.target.value as 'LAWYER_RESEARCH' | 'EVIDENCE_PREP' | 'CITIZEN_ASSIST')
+                        }
+                        className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                      >
+                        <option value="LAWYER_RESEARCH">Lawyer Legal Research &amp; Statutes</option>
+                        <option value="EVIDENCE_PREP">Evidence &amp; Case Strategy Prep</option>
+                        <option value="CITIZEN_ASSIST">Citizen Rights / Police / FRSC</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700">
+                        Preferred Language
+                      </label>
+                      <select
+                        value={outboundLang}
+                        onChange={(e) => setOutboundLang(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                      >
+                        <option value="en">English (Nigeria)</option>
+                        <option value="ha">Hausa</option>
+                        <option value="yo">Yoruba</option>
+                        <option value="ig">Igbo</option>
+                        <option value="fr">French</option>
+                      </select>
+                    </div>
+                    <div className="flex items-end">
+                      <button
+                        type="submit"
+                        disabled={outboundCalling}
+                        className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2.5 text-xs font-bold text-white shadow-sm transition hover:bg-emerald-800 disabled:opacity-50"
+                      >
+                        <PhoneCall className="h-3.5 w-3.5" />
+                        {outboundCalling ? 'Calling Your Phone...' : 'Call My Phone Now'}
+                      </button>
+                    </div>
+                  </form>
+
+                  {outboundResult && (
+                    <div className="mt-3 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-950">
+                      <strong>Call Started ({outboundResult.status})</strong> — Calling{' '}
+                      <code>{outboundResult.to}</code> via {outboundResult.provider}. Call UUID:{' '}
+                      <code>{outboundResult.callUuid}</code>
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="rounded-2xl border border-brand-200 bg-brand-50 p-5 text-xs text-brand-950">
                 <div className="text-sm font-bold text-brand-900">
                   Multi-Region Phone-First Helpline (No Internet Needed for Callers)

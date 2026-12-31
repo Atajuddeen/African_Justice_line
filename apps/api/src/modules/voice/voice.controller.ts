@@ -48,11 +48,31 @@ export class VoiceController {
     return this.voiceService.handleRegionalJsonVoiceWebhook('INFOBIP_VOICE', body);
   }
 
-  // 4. Vonage Voice API (NCCO JSON Webhook)
+  // 4. Vonage Voice API (NCCO JSON Webhook — supports multi-turn speech & lawyer research)
   @Public()
   @Post('vonage/webhook')
-  vonageWebhook(@Body() body: any) {
-    return this.voiceService.handleVonageWebhook(body);
+  vonageWebhook(
+    @Body() body: any,
+    @Query('mode') mode?: string,
+    @Query('lang') lang?: string,
+  ) {
+    return this.voiceService.handleVonageWebhook(body, mode, lang);
+  }
+
+  // Admin-Only Live Outbound AI Phone Call (Calls verified admin/lawyer handset via Vonage)
+  @ApiBearerAuth()
+  @RequirePermissions(PermissionCode.CALL_MANAGE)
+  @Post('admin/outbound-call')
+  triggerAdminOutboundCall(
+    @Req() req: { user?: any },
+    @Body()
+    body: {
+      phoneNumber: string;
+      mode?: 'LAWYER_RESEARCH' | 'EVIDENCE_PREP' | 'CITIZEN_ASSIST';
+      language?: string;
+    },
+  ) {
+    return this.voiceService.initiateAdminOutboundAiCall(req.user, body);
   }
 
   // Twilio Programmable Voice — Multi-Turn TwiML Webhooks
