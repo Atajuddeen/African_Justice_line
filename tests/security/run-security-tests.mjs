@@ -617,7 +617,7 @@ async function main() {
     assert.ok(rec.data.record.transcript.every((m) => Boolean(m.messageId)));
   });
 
-  await test('Vonage NCCO JSON webhook & Master Admin 14-provider catalog (4 AI + 6 Voice + Storage/Translation/SMTP/SMS)', async () => {
+  await test('Vonage NCCO JSON webhook & Master Admin 15-provider catalog (5 AI incl. NVIDIA Nemotron 3.5 Super VL + 6 Voice + Storage/Translation/SMTP/SMS)', async () => {
     const vg = await req('/voice/vonage/webhook', {
       method: 'POST',
       body: { from: '+2348088881111' },
@@ -631,6 +631,7 @@ async function main() {
     const keys = provs.data.map((p) => p.providerKey);
     for (const k of [
       'GROQ',
+      'NVIDIA_NIM',
       'GEMINI_AI',
       'OPENAI_AI',
       'ANTHROPIC_AI',

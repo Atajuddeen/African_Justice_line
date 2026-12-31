@@ -12,6 +12,7 @@ import {
 export interface StructuredLegalResponse {
   providerStatus:
     | 'GROQ_LIVE'
+    | 'NVIDIA_NIM_LIVE'
     | 'GEMINI_LIVE'
     | 'OPENAI_LIVE'
     | 'ANTHROPIC_LIVE'
@@ -48,13 +49,15 @@ export interface StructuredLegalResponse {
 }
 
 interface AiProviderCandidate {
-  key: 'GROQ' | 'GEMINI_AI' | 'OPENAI_AI' | 'ANTHROPIC_AI';
-  liveLabel: 'GROQ_LIVE' | 'GEMINI_LIVE' | 'OPENAI_LIVE' | 'ANTHROPIC_LIVE';
+  key: 'GROQ' | 'NVIDIA_NIM' | 'GEMINI_AI' | 'OPENAI_AI' | 'ANTHROPIC_AI';
+  liveLabel: 'GROQ_LIVE' | 'NVIDIA_NIM_LIVE' | 'GEMINI_LIVE' | 'OPENAI_LIVE' | 'ANTHROPIC_LIVE';
   priority: number;
   apiKey: string;
   model: string;
   timeoutMs: number;
   temperature: number;
+  apiBaseUrl?: string;
+  enableThinking?: boolean;
 }
 
 const URGENCY_KEYWORDS = [
@@ -89,8 +92,9 @@ export class AiOrchestrationService {
    */
   private async resolveOrderedAiProviders(): Promise<AiProviderCandidate[]> {
     const cfg = loadAppConfig();
-    const [groqDb, geminiDb, openaiDb, anthropicDb] = await Promise.all([
+    const [groqDb, nvidiaDb, geminiDb, openaiDb, anthropicDb] = await Promise.all([
       this.settings.getDecryptedProviderConfig('GROQ'),
+      this.settings.getDecryptedProviderConfig('NVIDIA_NIM'),
       this.settings.getDecryptedProviderConfig('GEMINI_AI'),
       this.settings.getDecryptedProviderConfig('OPENAI_AI'),
       this.settings.getDecryptedProviderConfig('ANTHROPIC_AI'),
@@ -112,11 +116,25 @@ export class AiOrchestrationService {
       });
     }
 
+    if (nvidiaDb && nvidiaDb.enabled !== false && nvidiaDb.apiKey) {
+      list.push({
+        key: 'NVIDIA_NIM',
+        liveLabel: 'NVIDIA_NIM_LIVE',
+        priority: Number(nvidiaDb.priority || 2),
+        apiKey: nvidiaDb.apiKey,
+        model: nvidiaDb.model || 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+        apiBaseUrl: String(nvidiaDb.apiBaseUrl || 'https://integrate.api.nvidia.com/v1').replace(/\/+$/, ''),
+        enableThinking: Boolean(nvidiaDb.enableThinking),
+        timeoutMs: Number(nvidiaDb.timeoutMs || 30000),
+        temperature: nvidiaDb.temperature !== undefined ? Number(nvidiaDb.temperature) : 0.2,
+      });
+    }
+
     if (geminiDb && geminiDb.enabled !== false && geminiDb.apiKey) {
       list.push({
         key: 'GEMINI_AI',
         liveLabel: 'GEMINI_LIVE',
-        priority: Number(geminiDb.priority || 2),
+        priority: Number(geminiDb.priority || 3),
         apiKey: geminiDb.apiKey,
         model: geminiDb.model || 'gemini-2.5-flash',
         timeoutMs: Number(geminiDb.timeoutMs || 20000),
@@ -128,7 +146,7 @@ export class AiOrchestrationService {
       list.push({
         key: 'OPENAI_AI',
         liveLabel: 'OPENAI_LIVE',
-        priority: Number(openaiDb.priority || 3),
+        priority: Number(openaiDb.priority || 4),
         apiKey: openaiDb.apiKey,
         model: openaiDb.model || 'gpt-4o-mini',
         timeoutMs: Number(openaiDb.timeoutMs || 20000),
@@ -140,7 +158,7 @@ export class AiOrchestrationService {
       list.push({
         key: 'ANTHROPIC_AI',
         liveLabel: 'ANTHROPIC_LIVE',
-        priority: Number(anthropicDb.priority || 4),
+        priority: Number(anthropicDb.priority || 5),
         apiKey: anthropicDb.apiKey,
         model: anthropicDb.model || 'claude-3-5-sonnet-latest',
         timeoutMs: Number(anthropicDb.timeoutMs || 20000),
@@ -161,26 +179,36 @@ export class AiOrchestrationService {
     const timer = setTimeout(() => controller.abort(), cand.timeoutMs);
     const trimmedHistory = history.slice(-8);
     try {
-      if (cand.key === 'GROQ' || cand.key === 'OPENAI_AI') {
+      if (cand.key === 'GROQ' || cand.key === 'OPENAI_AI' || cand.key === 'NVIDIA_NIM') {
         const endpoint =
           cand.key === 'GROQ'
             ? 'https://api.groq.com/openai/v1/chat/completions'
-            : 'https://api.openai.com/v1/chat/completions';
+            : cand.key === 'NVIDIA_NIM'
+              ? `${cand.apiBaseUrl || 'https://integrate.api.nvidia.com/v1'}/chat/completions`
+              : 'https://api.openai.com/v1/chat/completions';
+        const payload: Record<string, unknown> = {
+          model: cand.model,
+          temperature: cand.temperature,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            ...trimmedHistory,
+            { role: 'user', content: userPrompt },
+          ],
+        };
+        if (cand.key === 'NVIDIA_NIM') {
+          payload.max_tokens = 2048;
+          payload.top_p = 0.95;
+          if (cand.enableThinking) {
+            payload.chat_template_kwargs = { enable_thinking: true };
+          }
+        }
         const res = await fetch(endpoint, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${cand.apiKey}`,
           },
-          body: JSON.stringify({
-            model: cand.model,
-            temperature: cand.temperature,
-            messages: [
-              { role: 'system', content: systemPrompt },
-              ...trimmedHistory,
-              { role: 'user', content: userPrompt },
-            ],
-          }),
+          body: JSON.stringify(payload),
           signal: controller.signal,
         });
         if (!res.ok) throw new Error(`HTTP_${res.status}`);

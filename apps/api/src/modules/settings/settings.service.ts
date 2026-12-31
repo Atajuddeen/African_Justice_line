@@ -35,12 +35,40 @@ export const PROVIDER_CATALOG: ProviderDefinition[] = [
     ],
   },
   {
+    providerKey: 'NVIDIA_NIM',
+    displayName: 'NVIDIA Nemotron 3.5 Super VL (120B-A12B — Multimodal & Reasoning)',
+    description:
+      'NVIDIA NIM API (build.nvidia.com) running Nemotron 3.5 Super VL 120B-A12B. Set Priority = 1 to manage all platform AI responses, or keep in automatic failover with Groq/Gemini/OpenAI/Anthropic.',
+    fields: [
+      { key: 'enabled', label: 'Enable NVIDIA Nemotron 3.5 Super VL', type: 'boolean', defaultValue: true },
+      { key: 'priority', label: 'Failover Priority (1 = Primary)', type: 'number', defaultValue: 2 },
+      { key: 'apiKey', label: 'NVIDIA NIM API Key', type: 'secret', placeholder: 'nvapi-...' },
+      {
+        key: 'apiBaseUrl',
+        label: 'NVIDIA NIM Base URL',
+        type: 'text',
+        defaultValue: 'https://integrate.api.nvidia.com/v1',
+        placeholder: 'https://integrate.api.nvidia.com/v1',
+      },
+      {
+        key: 'model',
+        label: 'NVIDIA Model ID',
+        type: 'text',
+        defaultValue: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+        placeholder: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+      },
+      { key: 'enableThinking', label: 'Enable Deep Reasoning (Thinking Mode)', type: 'boolean', defaultValue: false },
+      { key: 'timeoutMs', label: 'Request Timeout (ms)', type: 'number', defaultValue: 30000 },
+      { key: 'temperature', label: 'Temperature (0.0 - 0.6)', type: 'number', defaultValue: 0.2 },
+    ],
+  },
+  {
     providerKey: 'GEMINI_AI',
-    displayName: 'Google Gemini AI (Priority 2 Failover)',
+    displayName: 'Google Gemini AI (Failover)',
     description: 'Google Gemini API for legal reasoning, multilingual support, and automatic AI failover.',
     fields: [
       { key: 'enabled', label: 'Enable Google Gemini AI', type: 'boolean', defaultValue: true },
-      { key: 'priority', label: 'Failover Priority (1 = Primary)', type: 'number', defaultValue: 2 },
+      { key: 'priority', label: 'Failover Priority (1 = Primary)', type: 'number', defaultValue: 3 },
       { key: 'apiKey', label: 'Gemini API Key', type: 'secret', placeholder: 'AIza...' },
       { key: 'model', label: 'Gemini Model', type: 'text', defaultValue: 'gemini-2.5-flash', placeholder: 'gemini-2.5-flash' },
       { key: 'timeoutMs', label: 'Request Timeout (ms)', type: 'number', defaultValue: 20000 },
@@ -48,11 +76,11 @@ export const PROVIDER_CATALOG: ProviderDefinition[] = [
   },
   {
     providerKey: 'OPENAI_AI',
-    displayName: 'OpenAI GPT API (Priority 3 Failover)',
+    displayName: 'OpenAI GPT API (Failover)',
     description: 'OpenAI Chat Completions API as automatic failover when primary AI providers are unavailable.',
     fields: [
       { key: 'enabled', label: 'Enable OpenAI API', type: 'boolean', defaultValue: true },
-      { key: 'priority', label: 'Failover Priority (1 = Primary)', type: 'number', defaultValue: 3 },
+      { key: 'priority', label: 'Failover Priority (1 = Primary)', type: 'number', defaultValue: 4 },
       { key: 'apiKey', label: 'OpenAI API Key', type: 'secret', placeholder: 'sk-...' },
       { key: 'model', label: 'OpenAI Model', type: 'text', defaultValue: 'gpt-4o-mini', placeholder: 'gpt-4o-mini' },
       { key: 'timeoutMs', label: 'Request Timeout (ms)', type: 'number', defaultValue: 20000 },
@@ -60,11 +88,11 @@ export const PROVIDER_CATALOG: ProviderDefinition[] = [
   },
   {
     providerKey: 'ANTHROPIC_AI',
-    displayName: 'Anthropic Claude API (Priority 4 Failover)',
+    displayName: 'Anthropic Claude API (Failover)',
     description: 'Anthropic Claude Messages API as automatic failover for high-reliability legal reasoning.',
     fields: [
       { key: 'enabled', label: 'Enable Anthropic Claude', type: 'boolean', defaultValue: true },
-      { key: 'priority', label: 'Failover Priority (1 = Primary)', type: 'number', defaultValue: 4 },
+      { key: 'priority', label: 'Failover Priority (1 = Primary)', type: 'number', defaultValue: 5 },
       { key: 'apiKey', label: 'Anthropic API Key', type: 'secret', placeholder: 'sk-ant-...' },
       { key: 'model', label: 'Claude Model', type: 'text', defaultValue: 'claude-3-5-sonnet-latest', placeholder: 'claude-3-5-sonnet-latest' },
       { key: 'timeoutMs', label: 'Request Timeout (ms)', type: 'number', defaultValue: 20000 },
@@ -469,6 +497,24 @@ export class SettingsService {
             : `Groq API responded with HTTP ${res.status}. Check your API key.`;
         } catch (err: any) {
           message = `Network error contacting Groq API: ${err?.message || 'failed'}`;
+        }
+      }
+    } else if (providerKey === 'NVIDIA_NIM') {
+      const apiKey = decrypted?.apiKey;
+      const baseUrl = String(decrypted?.apiBaseUrl || 'https://integrate.api.nvidia.com/v1').replace(/\/+$/, '');
+      if (!apiKey) {
+        message = 'NVIDIA NIM API key (nvapi-...) is not configured yet.';
+      } else {
+        try {
+          const res = await fetch(`${baseUrl}/models`, {
+            headers: { Authorization: `Bearer ${apiKey}` },
+          });
+          ok = res.ok;
+          message = res.ok
+            ? `NVIDIA NIM API verified successfully (HTTP 200) — ready for ${decrypted?.model || 'nvidia/nemotron-3.5-super-vl-120b-a12b'}.`
+            : `NVIDIA NIM API responded with HTTP ${res.status}. Check your nvapi- key.`;
+        } catch (err: any) {
+          message = `Network error contacting NVIDIA NIM API: ${err?.message || 'failed'}`;
         }
       }
     } else if (providerKey === 'GEMINI_AI') {
