@@ -286,18 +286,19 @@ export class AiOrchestrationService {
     if (req && req !== 'en' && req !== 'english') return req;
 
     const lower = text.toLowerCase();
+    const fulaniSignals = [
+      'jam waali', 'no mbadda', 'fulfulde', 'fulani', 'pullo', 'ɓiɗɗo', 'biddo', 'ballal',
+      'laawol', 'mi yiɗi', 'mi yidi', 'miɗo', 'mido', 'hakke', 'suudu', 'sukaaɓe', 'sukaabe',
+      'innde am', 'diiwal', 'waylu demngal',
+    ];
+    if (fulaniSignals.some((w) => lower.includes(w))) return 'ff';
+
     const hausaSignals = [
       'sannu', 'yaya', 'ina', 'dan sanda', 'ɗan sanda', 'yaro', 'yara', 'fyade', 'fyaɗe', 'kotu', 'lauya',
       'hakki', 'hakkina', 'taimako', 'mota', 'zalunci', 'kama ni', 'bashi', 'gida',
-      'katsina', 'magana', 'shari', 'doka', 'dokar', 'aure', 'mace', 'iyali', 'hausa', 'canja harshe',
+      'magana', 'shari', 'doka', 'dokar', 'aure', 'mace', 'iyali', 'hausa', 'canja harshe',
     ];
     if (hausaSignals.some((w) => lower.includes(w))) return 'ha';
-
-    const fulaniSignals = [
-      'jam waali', 'no mbadda', 'fulfulde', 'fulani', 'pullo', 'ɓiɗɗo', 'biddo', 'ballal',
-      'laawol', 'mi yiɗi', 'mi yidi', 'sariya', 'hakke', 'suudu', 'sukaaɓe', 'sukaabe',
-    ];
-    if (fulaniSignals.some((w) => lower.includes(w))) return 'ff';
 
     const yorubaSignals = [
       'bawo', 'báwo', 'olopa', 'ọlọpa', 'omo', 'ọmọ', 'ifinipabanilopo', 'ile ejo',

@@ -1176,6 +1176,7 @@ export class VoiceService {
       text: args?.text ?? rawBody?.text,
       speech: args?.speech ?? rawBody?.speech ?? rawBody?.transcript,
       digits: args?.digits ?? rawBody?.digits,
+      language: args?.language ?? rawBody?.language,
     };
 
     const caller = body.from || 'unknown';
@@ -1188,6 +1189,19 @@ export class VoiceService {
         providerCallId,
         callerPhone: caller,
       });
+
+    const explicitLang = String(body.language || '').trim().toLowerCase();
+    if (
+      explicitLang &&
+      ['en', 'ha', 'yo', 'ig', 'ff', 'pcm', 'fr'].includes(explicitLang) &&
+      session.preferredLanguage !== explicitLang
+    ) {
+      session.preferredLanguage = explicitLang;
+      await this.prisma.callSession.update({
+        where: { id: session.id },
+        data: { preferredLanguage: explicitLang },
+      });
+    }
 
     const speech = String(body.text || body.speech || '').trim();
     const digit = String(body.digits || '').trim();
