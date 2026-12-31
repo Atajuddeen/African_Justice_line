@@ -433,8 +433,30 @@ export class VoiceService {
         })
       : null;
 
-    // 1. Find nearest VERIFIED lawyer (same division -> same state -> same country)
+    // 1. Find nearest VERIFIED & AVAILABLE lawyer (same division -> same state -> same country)
+    const lawyerInclude = {
+      division: true,
+      user: { select: { phone: true } },
+      availability: { where: { isAcceptingCases: true }, take: 1 },
+    } as const;
+
     const lawyer =
+      (matchedDivision
+        ? await this.prisma.lawyer.findFirst({
+            where: {
+              countryId: country.id,
+              verificationStatus: 'VERIFIED',
+              referralRestricted: false,
+              availability: { some: { isAcceptingCases: true } },
+              OR: [
+                { divisionId: matchedDivision.id },
+                { division: { parentDivisionId: matchedDivision.id } },
+              ],
+            },
+            include: lawyerInclude,
+            orderBy: { createdAt: 'desc' },
+          })
+        : null) ||
       (matchedDivision
         ? await this.prisma.lawyer.findFirst({
             where: {
@@ -446,12 +468,23 @@ export class VoiceService {
                 { division: { parentDivisionId: matchedDivision.id } },
               ],
             },
-            include: { division: true },
+            include: lawyerInclude,
           })
         : null) ||
       (await this.prisma.lawyer.findFirst({
+        where: {
+          countryId: country.id,
+          verificationStatus: 'VERIFIED',
+          referralRestricted: false,
+          availability: { some: { isAcceptingCases: true } },
+          user: { phone: { not: null } },
+        },
+        include: lawyerInclude,
+        orderBy: { createdAt: 'desc' },
+      })) ||
+      (await this.prisma.lawyer.findFirst({
         where: { countryId: country.id, verificationStatus: 'VERIFIED', referralRestricted: false },
-        include: { division: true },
+        include: lawyerInclude,
       }));
 
     // 2. Find verified Human-Rights / Legal-Aid / Child-Protection Organisation in the same area/country
@@ -555,15 +588,22 @@ export class VoiceService {
       },
     });
 
+    const isAvailableNow = Boolean(lawyer?.availability && lawyer.availability.length > 0);
+    const bridgePhone = isAvailableNow && lawyer?.user?.phone ? lawyer.user.phone : null;
+
     return {
       callerIdCode,
       caseReference,
       referralId,
+      isAvailableNow,
+      // Server-side call-bridging target ONLY (never spoken aloud to caller to protect lawyer privacy)
+      bridgePhone,
       matchedLawyer: lawyer
         ? {
             lawyerCode: lawyer.lawyerCode,
             fullLegalName: lawyer.fullLegalName,
             area: lawyer.division?.displayName || country.name,
+            availableNow: isAvailableNow,
           }
         : null,
       matchedHumanRightsOrgs: fallbackOrgs.map((o) => ({
@@ -972,9 +1012,14 @@ export class VoiceService {
         callerIdCode: matched?.callerIdCode,
         caseReference: matched?.caseReference,
         referralId: matched?.referralId,
+        action: matched?.bridgePhone ? 'BRIDGE_CALL' : 'SAY',
+        transferTo: matched?.bridgePhone || null,
+        lawyerAvailableNow: Boolean(matched?.isAvailableNow),
         matchedLawyer: matched?.matchedLawyer,
         matchedHumanRightsOrgs: matched?.matchedHumanRightsOrgs,
-        say: `${lawyerMsg}${orgMsg} Your case reference is ${matched?.caseReference} and your caller ID is ${matched?.callerIdCode}.`,
+        say: matched?.bridgePhone
+          ? `${lawyerMsg}${orgMsg} Your case reference is ${matched?.caseReference}. Connecting you live to your matched available lawyer now. Please hold.`
+          : `${lawyerMsg}${orgMsg} Your case reference is ${matched?.caseReference} and your caller ID is ${matched?.callerIdCode}.`,
       };
     }
 
@@ -1132,6 +1177,28 @@ export class VoiceService {
 
     const cleanDigit = (digits || '1').trim();
     const turnAction = `${tw.webhookBaseUrl}/turn?sid=${encodeURIComponent(internalSessionId)}`;
+
+    if (cleanDigit === '7') {
+      const matched = await this.connectCallerToLocalLawyerAndHumanRights({
+        sessionId: session.id,
+        summary: 'Caller pressed Key 7 on Twilio Voice to connect to an available verified local lawyer.',
+      });
+      if (matched?.bridgePhone) {
+        return [
+          '<?xml version="1.0" encoding="UTF-8"?>',
+          '<Response>',
+          `<Say>Your case reference is ${escapeXml(matched.caseReference)}. Connecting you now to verified lawyer ${escapeXml(matched.matchedLawyer?.fullLegalName || 'on duty')} in ${escapeXml(matched.matchedLawyer?.area || 'your area')}. Please hold.</Say>`,
+          `<Dial>${escapeXml(matched.bridgePhone)}</Dial>`,
+          '</Response>',
+        ].join('');
+      }
+      return [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<Response>',
+        `<Say>Your case reference is ${escapeXml(matched?.caseReference || '')}. Your request has been queued for the nearest verified lawyer and human rights partner. Thank you for calling JusticeLine Africa.</Say>`,
+        '</Response>',
+      ].join('');
+    }
 
     if (cleanDigit === '0') {
       await this.prisma.callSession.update({
@@ -1335,6 +1402,28 @@ export class VoiceService {
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<Response>',
         `<Say>Your protected JusticeLine reference is ${escapeXml(spokenRef)}. A human officer has been notified. Thank you for calling.</Say>`,
+        '</Response>',
+      ].join('');
+    }
+
+    if (dtmf === '7') {
+      const matched = await this.connectCallerToLocalLawyerAndHumanRights({
+        sessionId: session.id,
+        summary: "Caller pressed Key 7 on Africa's Talking Voice to connect to an available verified local lawyer.",
+      });
+      if (matched?.bridgePhone) {
+        return [
+          '<?xml version="1.0" encoding="UTF-8"?>',
+          '<Response>',
+          `<Say>Your JusticeLine case reference is ${escapeXml(matched.caseReference)}. Connecting you live to verified lawyer ${escapeXml(matched.matchedLawyer?.fullLegalName || 'on duty')} in ${escapeXml(matched.matchedLawyer?.area || 'your area')}. Please hold.</Say>`,
+          `<Dial phoneNumbers="${escapeXml(matched.bridgePhone)}" sequential="true"/>`,
+          '</Response>',
+        ].join('');
+      }
+      return [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<Response>',
+        `<Say>Your JusticeLine case reference is ${escapeXml(matched?.caseReference || '')}. A verified lawyer in your area has been notified and will follow up shortly.</Say>`,
         '</Response>',
       ].join('');
     }
