@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { apiFetch, saveSession } from '@/lib/api';
 
@@ -25,6 +25,14 @@ export default function LoginPage() {
   const [mfaRequired, setMfaRequired] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [isLocalDev, setIsLocalDev] = useState(false);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const host = window.location.hostname;
+      setIsLocalDev(host === 'localhost' || host === '127.0.0.1');
+    }
+  }, []);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -51,7 +59,7 @@ export default function LoginPage() {
 
   return (
     <div className="mx-auto max-w-4xl px-4 py-12 sm:px-6">
-      <div className="grid gap-8 md:grid-cols-2">
+      <div className={`grid gap-8 ${isLocalDev ? 'md:grid-cols-2' : 'mx-auto max-w-md'}`}>
         <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
           <h1 className="text-xl font-bold text-slate-900">Sign In to JusticeLine Africa</h1>
           <p className="mt-1 text-xs text-slate-600">
@@ -123,33 +131,35 @@ export default function LoginPage() {
           </div>
         </div>
 
-        {/* Local Development Testing Quick-Fill Panel */}
-        <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-6">
-          <h2 className="text-sm font-bold text-amber-950">
-            Local Development Test Accounts
-          </h2>
-          <p className="mt-1 text-xs text-amber-900">
-            Click any role below to fill the email field. Development password is configured in{' '}
-            <code>.env</code> (<code>DEV_ADMIN_PASSWORD</code>; default local dev:{' '}
-            <code>JusticeLine!Dev2026</code>). Never use these accounts in production.
-          </p>
-          <div className="mt-4 grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-            {DEV_QUICK_ACCOUNTS.map((acc) => (
-              <button
-                key={acc.email}
-                type="button"
-                onClick={() => {
-                  setIdentifier(acc.email);
-                  setPassword('JusticeLine!Dev2026');
-                }}
-                className="rounded border border-amber-300 bg-white px-2.5 py-1.5 text-left text-xs font-medium text-slate-800 hover:bg-amber-100"
-              >
-                <div className="font-semibold">{acc.label}</div>
-                <div className="truncate text-[10px] text-slate-500">{acc.email}</div>
-              </button>
-            ))}
+        {/* Local Development Testing Quick-Fill Panel (Localhost ONLY — never exposed in production) */}
+        {isLocalDev && (
+          <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-6">
+            <h2 className="text-sm font-bold text-amber-950">
+              Local Development Test Accounts
+            </h2>
+            <p className="mt-1 text-xs text-amber-900">
+              Click any role below to fill the email field. Development password is configured in{' '}
+              <code>.env</code> (<code>DEV_ADMIN_PASSWORD</code>; default local dev:{' '}
+              <code>JusticeLine!Dev2026</code>). Never use these accounts in production.
+            </p>
+            <div className="mt-4 grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+              {DEV_QUICK_ACCOUNTS.map((acc) => (
+                <button
+                  key={acc.email}
+                  type="button"
+                  onClick={() => {
+                    setIdentifier(acc.email);
+                    setPassword('JusticeLine!Dev2026');
+                  }}
+                  className="rounded border border-amber-300 bg-white px-2.5 py-1.5 text-left text-xs font-medium text-slate-800 hover:bg-amber-100"
+                >
+                  <div className="font-semibold">{acc.label}</div>
+                  <div className="truncate text-[10px] text-slate-500">{acc.email}</div>
+                </button>
+              ))}
+            </div>
           </div>
-        </div>
+        )}
       </div>
     </div>
   );
