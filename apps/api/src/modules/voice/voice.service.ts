@@ -1437,9 +1437,13 @@ export class VoiceService {
         previousProvider,
         aiProviderUsed: aiResp.providerUsed,
         aiProviderStatus: aiResp.providerStatus,
-        say: resumedFromFailover
-          ? `Welcome back, continuing your conversation seamlessly. ${aiResp.explanation.slice(0, 600)}`
-          : aiResp.explanation.slice(0, 650),
+        emotionalState: aiResp.emotionalState,
+        say: this.humanizeTextForSpeech(
+          resumedFromFailover
+            ? `Welcome back, continuing your conversation seamlessly. ${aiResp.explanation}`
+            : aiResp.explanation,
+          650,
+        ),
       };
     }
 
@@ -2570,17 +2574,41 @@ export class VoiceService {
     return Buffer.concat([header, pcmOut]);
   }
 
+  /**
+   * Cleans markdown symbols, expands legal/currency abbreviations into natural spoken words,
+   * and trims cleanly at a complete sentence boundary (never cutting a word in half on a live call).
+   */
+  humanizeTextForSpeech(rawText: string, maxChars = 600): string {
+    const cleaned = String(rawText || '')
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/[*#_`~>|]/g, '')
+      .replace(/\bNGN\s?([0-9,]+)/gi, '$1 Naira')
+      .replace(/\bCFRN\b/g, 'Nigerian Constitution')
+      .replace(/\bFRSC\b/g, 'Federal Road Safety Corps')
+      .replace(/\bSec\.\s*/gi, 'Section ')
+      .replace(/---+/g, '. ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (cleaned.length <= maxChars) return cleaned;
+    const sliced = cleaned.slice(0, maxChars);
+    const lastStop = Math.max(
+      sliced.lastIndexOf('. '),
+      sliced.lastIndexOf('? '),
+      sliced.lastIndexOf('! '),
+    );
+    return lastStop > Math.floor(maxChars * 0.55)
+      ? sliced.slice(0, lastStop + 1).trim()
+      : `${sliced.replace(/\s+\S*$/, '').trim()}.`;
+  }
+
   async synthesizeHumanSpeechWav(
     rawText: string,
     lang = 'en',
     targetRate: 8000 | 24000 = 8000,
     emotionalState?: string,
   ): Promise<Buffer> {
-    const cleanText = String(rawText || '')
-      .replace(/[*#_`]/g, '')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 600);
+    const cleanText = this.humanizeTextForSpeech(rawText, 600);
     if (!cleanText) {
       throw new BadRequestException('Text is required for speech synthesis.');
     }
@@ -2606,21 +2634,23 @@ export class VoiceService {
         ? 'Use an extra-gentle, deeply compassionate, slow, soothing, steady human counselor tone to calm a crying or frightened person and make them feel safe and supported. '
         : detectedEmotion === 'DISTRESSED'
           ? 'Use a calm, reassuring, empathetic human counselor tone. '
-          : '';
+          : 'Use a warm, lively, natural human conversational tone with genuine warmth and natural breathing pauses. ';
 
     const styleDirection =
       emotionTone +
       (cleanLang === 'ha' || cleanLang === 'hausa'
-        ? 'Speak like a warm, caring, real native Hausa human counselor from Kano/Katsina Nigeria, with authentic natural Hausa rising and falling tones (karin sauti), clear hooked consonants (ɓ, ɗ, ƙ), natural breathing pauses, and zero robotic stiffness'
+        ? 'Speak as a fluent native Hausa human speaker from Kano/Katsina Nigeria with authentic, crystal-clear Hausa rising and falling tones (karin sauti), natural hooked consonants (ɓ, ɗ, ƙ, ƴ), smooth everyday Hausa rhythm, and zero robotic stiffness'
         : cleanLang === 'yo' || cleanLang === 'yoruba'
-          ? 'Speak like a warm, respectful native Yorùbá human counselor from Nigeria, with authentic Yorùbá high, mid, and low tonal contours and natural conversational cadence'
+          ? 'Speak as a fluent native Yorùbá human speaker from Nigeria with authentic high, mid, and low Yorùbá tonal contours, warm respectful delivery, and zero robotic stiffness'
           : cleanLang === 'ig' || cleanLang === 'igbo'
-            ? 'Speak like a warm, respectful native Igbo human counselor from Nigeria, with authentic Igbo tones, clear vowel articulation, and natural human cadence'
+            ? 'Speak as a fluent native Igbo human speaker from Nigeria with authentic Igbo tones, crystal-clear vowels (ị, ọ, ụ, ṅ), warm natural delivery, and zero robotic stiffness'
             : cleanLang === 'ff' || cleanLang === 'fulani' || cleanLang === 'fulfulde'
-              ? 'Speak like a warm, calm native Nigerian Fulfulde (Fulani) human counselor from Katsina/Adamawa, with authentic Fulfulde pronunciation (ɓ, ɗ, ƴ, ŋ) and respectful conversational rhythm'
+              ? 'Speak as a fluent native Nigerian Fulfulde (Fulani) human speaker from Katsina/Adamawa with authentic Fulfulde pronunciation (ɓ, ɗ, ƴ, ŋ), calm respectful cadence, and zero robotic stiffness'
               : cleanLang === 'pcm' || cleanLang === 'pidgin'
-                ? 'Speak like a warm, friendly, empathetic Nigerian human counselor speaking natural everyday Nigerian Pidgin clearly and respectfully'
-                : 'Speak like a warm, empathetic, clear Nigerian English human helpline counselor with natural conversational pacing');
+                ? 'Speak as a fluent, warm Nigerian human speaker speaking natural everyday Nigerian Pidgin with authentic Nigerian rhythm and zero robotic stiffness'
+                : cleanLang === 'fr'
+                  ? 'Speak as a fluent, warm French human counselor with natural conversational pacing and zero robotic stiffness'
+                  : 'Speak as a fluent, warm, empathetic Nigerian English human counselor with natural conversational pacing and zero robotic stiffness');
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 45000);
