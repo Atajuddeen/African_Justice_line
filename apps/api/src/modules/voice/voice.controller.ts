@@ -64,7 +64,11 @@ export class VoiceController {
     @Body() body: Record<string, string>,
     @Headers('x-twilio-signature') signature?: string,
   ) {
-    const url = `${req.protocol}://${req.headers.host}${req.originalUrl}`;
+    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+      .split(',')[0]
+      .trim();
+    const host = req.headers['x-forwarded-host'] || req.headers.host;
+    const url = `${proto}://${host}${req.originalUrl}`;
     return this.voiceService.handleTwilioWebhook(url, body, signature);
   }
 
