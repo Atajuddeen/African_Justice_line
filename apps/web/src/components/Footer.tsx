@@ -59,7 +59,7 @@ export function Footer() {
         </div>
       </div>
       <div className="border-t border-slate-800/80 py-4 text-center text-xs text-slate-500">
-        JusticeLine Africa · Apache-2.0 Open-Source Digital Public Good · RushPoint Logistics
+        JusticeLine Africa · Apache-2.0 Open-Source Digital Public Good · RUSHPOINT LOGISTICS LTD (RC 9722702)
       </div>
     </footer>
   );

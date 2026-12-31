@@ -8,8 +8,10 @@
 [![DPG Aligned](https://img.shields.io/badge/Open_Source-DPG_%26_UNICEF_Ready-0f766e.svg)](./docs/DPG_STANDARD_CHECKLIST.md)
 
 > **Product Name:** **JusticeLine Africa**  
-> **Proposed Legal Applicant:** **RushPoint Logistics** (Nigerian private limited company)  
+> **Legal Applicant:** **RUSHPOINT LOGISTICS LTD** (Private Company Limited by Shares — CAC Registration No. **RC 9722702**, incorporated under CAMA 2020, Federal Republic of Nigeria, 29 July 2026)  
 > **Open-Source Licence:** [Apache License 2.0](./LICENSE)  
+> **Live Production Platform:** https://justiceline-africa.vercel.app  
+> **Live API & Swagger Docs:** https://justiceline-africa-api.vercel.app/api/docs  
 > **Repository:** https://github.com/Atajuddeen/African_Justice_line
 
 ---

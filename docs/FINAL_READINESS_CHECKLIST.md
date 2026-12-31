@@ -38,10 +38,11 @@
 - [ ] **Accredited Partner MOUs:** Sign real referral agreements with at least 2–3 verified Nigerian child-protection NGOs, SARC (Sexual Assault Referral Centres), and Legal Aid Council / FIDA / NBA human-rights lawyers.
 
 ### 3. Corporate, Legal & UNICEF Venture Fund Prerequisites
-- [ ] **Attach Official Corporate Documents:** Insert exact **RushPoint Logistics** Nigerian CAC incorporation details (RC number, certificate, directors) into `docs/UNICEF_PROJECT_OVERVIEW.md` and `docs/UNICEF_APPLICATION_READINESS.md`.
+- [x] **Official Corporate Documents Recorded:** **RUSHPOINT LOGISTICS LTD** — Private Company Limited by Shares, CAC **Company Registration No. RC 9722702**, incorporated **29 July 2026** under CAMA 2020 (Abuja). Updated in `README.md`, `docs/UNICEF_PROJECT_OVERVIEW.md`, and `docs/UNICEF_APPLICATION_READINESS.md`.
+- [x] **Open-Source GitHub Repo Published:** Live Apache-2.0 repository at https://github.com/Atajuddeen/African_Justice_line (zero secrets).
+- [x] **14 Official Nigerian Statutes Dual-Approved:** Live on production Neon Postgres (`100% VERIFIED_GROUNDED`).
 - [ ] **Confirm Active UNICEF Venture Fund Call Theme:** Check the live call at `unicefventurefund.org` to verify active thematic alignment (AI / Frontier Tech / Child Protection / DPG) and funding ceiling before applying.
 - [ ] **NDPA 2023 Legal Counsel & Child-Safeguarding Sign-Off:** Complete formal Nigeria Data Protection Act (NDPA) legal review and appoint a trained human Safeguarding Officer lead.
-- [ ] **Publish Open-Source GitHub Repo (When Approved):** Push clean code (`.env`, `.local-pg/`, `storage/`, `backups/` excluded) to a public Apache-2.0 GitHub repository.
 
 ### 4. Production Hosting (Held Awaiting Your Explicit Approval)
 - [ ] **Choose Production Linux VPS / Cloud Host:** Minimum 2–4 vCPU, 4–8 GB RAM, 40–80 GB SSD supporting Docker, PostgreSQL 16 + `pgvector`, Redis 7, TLS/HTTPS (`nginx.conf`), and WebSockets (for 1,000+ simultaneous calls: multi-replica API + PgBouncer + high-concurrency telecom trunk).
