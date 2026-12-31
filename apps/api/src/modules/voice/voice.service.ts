@@ -426,15 +426,43 @@ export class VoiceService {
     };
   }
 
+  private extractLawyerTierPreference(
+    speech?: string,
+    digit?: string,
+    awaitingChoice = false,
+  ): 'FREE_GOVERNMENT' | 'PRIVATE' | null {
+    const d = (digit || '').trim();
+    const text = (speech || '').trim().toLowerCase();
+
+    if (d === '71' || (awaitingChoice && d === '1')) return 'FREE_GOVERNMENT';
+    if (d === '72' || (awaitingChoice && d === '2')) return 'PRIVATE';
+
+    if (
+      /\b(free|government|gov|legal aid|pro bono|volunteer|sponsored|kyauta|gwamnati|na kyauta)\b/i.test(
+        text,
+      )
+    ) {
+      return 'FREE_GOVERNMENT';
+    }
+    if (/\b(private|paid|personal lawyer|mai zaman kansa|kuɗi|kudi|anas)\b/i.test(text)) {
+      return 'PRIVATE';
+    }
+    return null;
+  }
+
   /**
-   * Matches the nearest VERIFIED Lawyer + Human-Rights / Legal-Aid / Child-Protection Organisation
-   * in the caller's same area/state/country, ONLY when the case genuinely requires a lawyer
-   * (e.g., rape, child abuse, arrest/detention, violence, rights violation, court/criminal matter).
+   * Matches the nearest VERIFIED & AVAILABLE Lawyer(s) + Human-Rights / Legal-Aid Organisation
+   * in the caller's same area/state/country, ONLY when the case genuinely requires a lawyer:
+   * - Asks FREE/GOVERNMENT vs PRIVATE before proceeding if not yet chosen.
+   * - Automatically fails over to the next non-busy lawyer in the SAME role if one is busy/switched off.
+   * - NEVER silently switches between FREE/GOVERNMENT and PRIVATE without asking caller consent first.
    */
   async connectCallerToLocalLawyerAndHumanRights(params: {
     sessionId: string;
     areaHint?: string;
     summary?: string;
+    lawyerTierPreference?: 'FREE_GOVERNMENT' | 'PRIVATE' | null;
+    allowCrossRoleAfterConsent?: boolean;
   }) {
     const session = await this.prisma.callSession.findUnique({ where: { id: params.sessionId } });
     if (!session) return null;
@@ -446,10 +474,46 @@ export class VoiceService {
         caseReference: '',
         referralId: null,
         lawyerRequired: false,
+        awaitingLawyerTierChoice: false,
         triageReason: triage.reason,
         isAvailableNow: false,
         bridgePhone: null,
+        sameCategoryFailoverPhones: [] as string[],
+        crossCategoryConsentRequired: false,
+        crossCategoryPrompt: null as string | null,
         matchedLawyer: null,
+        sameCategoryBackupLawyers: [] as Array<{ lawyerCode: string; fullLegalName: string; area: string }>,
+        matchedHumanRightsOrgs: [],
+      };
+    }
+
+    const tierPref = params.lawyerTierPreference ?? this.extractLawyerTierPreference(params.summary);
+    if (!tierPref) {
+      const prevCtx = (session.contextSnapshot as Record<string, any>) || {};
+      await this.prisma.callSession.update({
+        where: { id: session.id },
+        data: {
+          contextSnapshot: {
+            ...prevCtx,
+            awaitingLawyerTierChoice: true,
+            pendingLawyerSummary: params.summary || '',
+          },
+        },
+      });
+      return {
+        callerIdCode: this.makeCallerIdCode(session.callerPhoneHash),
+        caseReference: '',
+        referralId: null,
+        lawyerRequired: true,
+        awaitingLawyerTierChoice: true,
+        triageReason: triage.reason,
+        isAvailableNow: false,
+        bridgePhone: null,
+        sameCategoryFailoverPhones: [] as string[],
+        crossCategoryConsentRequired: false,
+        crossCategoryPrompt: null as string | null,
+        matchedLawyer: null,
+        sameCategoryBackupLawyers: [] as Array<{ lawyerCode: string; fullLegalName: string; area: string }>,
         matchedHumanRightsOrgs: [],
       };
     }
@@ -470,20 +534,28 @@ export class VoiceService {
         })
       : null;
 
-    // 1. Find nearest VERIFIED & AVAILABLE lawyer (same division -> same state -> same country)
+    // 1. Find ALL VERIFIED & AVAILABLE lawyers matching the caller's chosen role (FREE/GOVERNMENT vs PRIVATE)
+    //    Ordered by least busy (lowest currentLoad) first so same-role failover picks a non-busy lawyer automatically!
+    const wantedServiceTypes =
+      tierPref === 'PRIVATE' ? ['PRIVATE'] : ['VOLUNTEER', 'SPONSORED'];
+    const oppositeServiceTypes =
+      tierPref === 'PRIVATE' ? ['VOLUNTEER', 'SPONSORED'] : ['PRIVATE'];
+
     const lawyerInclude = {
       division: true,
       user: { select: { phone: true } },
+      serviceTypes: true,
       availability: { where: { isAcceptingCases: true }, take: 1 },
     } as const;
 
-    const lawyer =
-      (matchedDivision
-        ? await this.prisma.lawyer.findFirst({
+    const fetchByTier = async (serviceTypes: string[]) => {
+      const localMatches = matchedDivision
+        ? await this.prisma.lawyer.findMany({
             where: {
               countryId: country.id,
               verificationStatus: 'VERIFIED',
               referralRestricted: false,
+              serviceTypes: { some: { serviceType: { in: serviceTypes } } },
               availability: { some: { isAcceptingCases: true } },
               OR: [
                 { divisionId: matchedDivision.id },
@@ -491,38 +563,63 @@ export class VoiceService {
               ],
             },
             include: lawyerInclude,
-            orderBy: { createdAt: 'desc' },
+            take: 10,
           })
-        : null) ||
-      (matchedDivision
-        ? await this.prisma.lawyer.findFirst({
-            where: {
-              countryId: country.id,
-              verificationStatus: 'VERIFIED',
-              referralRestricted: false,
-              OR: [
-                { divisionId: matchedDivision.id },
-                { division: { parentDivisionId: matchedDivision.id } },
-              ],
-            },
-            include: lawyerInclude,
-          })
-        : null) ||
-      (await this.prisma.lawyer.findFirst({
-        where: {
-          countryId: country.id,
-          verificationStatus: 'VERIFIED',
-          referralRestricted: false,
-          availability: { some: { isAcceptingCases: true } },
-          user: { phone: { not: null } },
+        : [];
+
+      const pool =
+        localMatches.length > 0
+          ? localMatches
+          : await this.prisma.lawyer.findMany({
+              where: {
+                countryId: country.id,
+                verificationStatus: 'VERIFIED',
+                referralRestricted: false,
+                serviceTypes: { some: { serviceType: { in: serviceTypes } } },
+                availability: { some: { isAcceptingCases: true } },
+              },
+              include: lawyerInclude,
+              take: 10,
+            });
+
+      // Sort by least busy (lowest currentLoad) and having a dialable phone number first
+      return pool.sort((a, b) => {
+        const aHasPhone = a.user?.phone ? 0 : 1;
+        const bHasPhone = b.user?.phone ? 0 : 1;
+        if (aHasPhone !== bHasPhone) return aHasPhone - bHasPhone;
+        const aLoad = a.availability?.[0]?.currentLoad ?? 0;
+        const bLoad = b.availability?.[0]?.currentLoad ?? 0;
+        return aLoad - bLoad;
+      });
+    };
+
+    const sameRoleCandidates = await fetchByTier(wantedServiceTypes);
+    const oppositeRoleCandidates = await fetchByTier(oppositeServiceTypes);
+
+    // Clear awaiting flag once tier is processed
+    const prevCtxAfter = (session.contextSnapshot as Record<string, any>) || {};
+    if (prevCtxAfter.awaitingLawyerTierChoice) {
+      await this.prisma.callSession.update({
+        where: { id: session.id },
+        data: {
+          contextSnapshot: {
+            ...prevCtxAfter,
+            awaitingLawyerTierChoice: false,
+            selectedLawyerTier: tierPref,
+          },
         },
-        include: lawyerInclude,
-        orderBy: { createdAt: 'desc' },
-      })) ||
-      (await this.prisma.lawyer.findFirst({
-        where: { countryId: country.id, verificationStatus: 'VERIFIED', referralRestricted: false },
-        include: lawyerInclude,
-      }));
+      });
+    }
+
+    const lawyer = sameRoleCandidates[0] || (params.allowCrossRoleAfterConsent ? oppositeRoleCandidates[0] : null) || null;
+    const sameRoleDialable = sameRoleCandidates.filter((l) => Boolean(l.user?.phone));
+    const sameCategoryFailoverPhones = sameRoleDialable.map((l) => String(l.user!.phone));
+    const crossCategoryAvailable = oppositeRoleCandidates.some((l) => Boolean(l.user?.phone));
+    const crossCategoryPrompt = crossCategoryAvailable
+      ? tierPref === 'FREE_GOVERNMENT'
+        ? 'If all Free/Government Legal Aid lawyers in your area are currently switched off or unreachable, would you like to be connected to an available Private Paid lawyer instead (private fees apply)? Please confirm before we dial a different category.'
+        : 'If our Private lawyer in your area is currently switched off or unreachable, would you like to be connected to an available Free/Government Legal Aid lawyer instead? Please confirm before we dial a different category.'
+      : null;
 
     // 2. Find verified Human-Rights / Legal-Aid / Child-Protection Organisation in the same area/country
     const orgs = await this.prisma.referralOrganisation.findMany({
@@ -595,15 +692,20 @@ export class VoiceService {
 
     let referralId: string | null = null;
     if (lawyer) {
+      const refServiceType = tierPref === 'PRIVATE' ? 'PRIVATE' : 'VOLUNTEER';
       const ref = await this.prisma.lawyerReferral.create({
         data: {
           caseId,
           lawyerId: lawyer.id,
           referredById: callerUser.id,
           matchLevel: matchedDivision ? 'LOCAL' : 'COUNTRY',
-          serviceType: 'VOLUNTEER',
+          serviceType: refServiceType,
           clientConsentId: consent.id,
-          feeDisclosureText: lawyer.feeStructureNotes || 'Verified referral — fee/pro-bono terms confirmed before engagement.',
+          feeDisclosureText:
+            lawyer.feeStructureNotes ||
+            (refServiceType === 'PRIVATE'
+              ? 'Private Paid Lawyer referral — fees are disclosed and agreed directly with the lawyer before engagement.'
+              : 'Free / Government Legal Aid referral — no private legal fee for eligible citizens.'),
           status: 'PENDING_LAWYER_RESPONSE',
         },
       });
@@ -633,18 +735,31 @@ export class VoiceService {
       caseReference,
       referralId,
       lawyerRequired: true,
+      awaitingLawyerTierChoice: false,
+      selectedTier: tierPref,
       triageReason: triage.reason,
       isAvailableNow,
       // Server-side call-bridging target ONLY (never spoken aloud to caller to protect lawyer privacy)
       bridgePhone,
+      // Same-category sequential failover numbers (automatically rings next non-busy lawyer in SAME role!)
+      sameCategoryFailoverPhones,
+      // Cross-category safety rule: NEVER silently dial opposite tier without explicit caller permission
+      crossCategoryConsentRequired: crossCategoryAvailable,
+      crossCategoryPrompt,
       matchedLawyer: lawyer
         ? {
             lawyerCode: lawyer.lawyerCode,
             fullLegalName: lawyer.fullLegalName,
             area: lawyer.division?.displayName || country.name,
+            tier: tierPref,
             availableNow: isAvailableNow,
           }
         : null,
+      sameCategoryBackupLawyers: sameRoleCandidates.slice(1).map((b) => ({
+        lawyerCode: b.lawyerCode,
+        fullLegalName: b.fullLegalName,
+        area: b.division?.displayName || country.name,
+      })),
       matchedHumanRightsOrgs: fallbackOrgs.map((o) => ({
         name: o.name,
         category: o.serviceCategory,
@@ -1039,18 +1154,27 @@ export class VoiceService {
 
     const speech = String(body.text || body.speech || '').trim();
     const digit = String(body.digits || '').trim();
+    const prevCtx = (session.contextSnapshot as Record<string, any>) || {};
+    const awaitingTier = Boolean(prevCtx.awaitingLawyerTierChoice);
+    const tierChoiceFromInput = this.extractLawyerTierPreference(speech, digit, awaitingTier);
+
     const speechWantsLawyer =
       Boolean(speech) &&
       /\b(connect.*lawyer|call.*lawyer|speak.*lawyer|need.*lawyer|want.*lawyer|transfer.*lawyer|haɗa ni da lauya|hada ni da lauya|ina buƙatar lauya|ina bukatar lauya|rape|raped|fyade|fyaɗe)\b/i.test(
         speech,
       );
 
-    if (digit === '7' || speechWantsLawyer) {
+    if (digit === '7' || digit === '71' || digit === '72' || speechWantsLawyer || (awaitingTier && tierChoiceFromInput)) {
+      const effectiveSummary =
+        (awaitingTier && prevCtx.pendingLawyerSummary ? `${prevCtx.pendingLawyerSummary} ${speech}`.trim() : speech) ||
+        `Offline phone caller requested direct lawyer connection on ${providerKey}.`;
       const matched = await this.connectCallerToLocalLawyerAndHumanRights({
         sessionId: session.id,
-        areaHint: speech || undefined,
-        summary: speech || `Offline phone caller requested direct lawyer connection on ${providerKey}.`,
+        areaHint: effectiveSummary || undefined,
+        summary: effectiveSummary,
+        lawyerTierPreference: tierChoiceFromInput,
       });
+
       if (matched && matched.lawyerRequired === false) {
         return {
           provider: providerKey,
@@ -1062,9 +1186,31 @@ export class VoiceService {
           say: 'This looks like a general legal information question that JusticeLine AI can answer immediately without connecting a lawyer. Please ask your question or press 7 again if you are facing rape, abuse, arrest, detention, or another serious legal issue.',
         };
       }
+
+      if (matched && matched.awaitingLawyerTierChoice) {
+        const isHausa =
+          session.preferredLanguage === 'ha' ||
+          /\b(lauya|fyade|fyaɗe|katsina|sannu|dan sanda|ɗan sanda|taimako|hada|haɗa)\b/i.test(effectiveSummary);
+        return {
+          provider: providerKey,
+          internalSessionId: session.internalSessionId,
+          callerIdCode: matched.callerIdCode,
+          action: 'ASK_LAWYER_TIER',
+          awaitingLawyerTierChoice: true,
+          transferTo: null,
+          say: isHausa
+            ? "Kafin in haɗa ka da lauya, don Allah zaɓi nau'in lauya: Danna 1 ko ka ce Kyauta don Lauyan Gwamnati ko na Kyauta, ko danna 2 ko ka ce Private don Lauya mai Zaman Kansa (ana biyan kuɗin aiki)."
+            : 'Before I connect you to a verified lawyer, please choose: Press 1 or say Free for a Free Government Legal Aid Lawyer, or press 2 or say Private for a Private Paid Lawyer (private legal fees apply).',
+        };
+      }
+
+      const tierLabel =
+        matched?.selectedTier === 'PRIVATE'
+          ? 'Private Paid Lawyer'
+          : 'Free / Government Legal Aid Lawyer';
       const lawyerMsg = matched?.matchedLawyer
-        ? `Matched local verified lawyer: ${matched.matchedLawyer.fullLegalName} (${matched.matchedLawyer.area}).`
-        : 'Queued for nearest verified lawyer.';
+        ? `Matched verified ${tierLabel}: ${matched.matchedLawyer.fullLegalName} (${matched.matchedLawyer.area}).`
+        : `Queued for the nearest available ${tierLabel}.`;
       const orgMsg = matched?.matchedHumanRightsOrgs?.[0]
         ? ` Local partner organisation: ${matched.matchedHumanRightsOrgs[0].name}.`
         : '';
@@ -1074,15 +1220,26 @@ export class VoiceService {
         callerIdCode: matched?.callerIdCode,
         caseReference: matched?.caseReference,
         referralId: matched?.referralId,
+        selectedTier: matched?.selectedTier,
         action: matched?.bridgePhone ? 'BRIDGE_CALL' : 'SAY',
-        transfer: matched?.bridgePhone ? { type: 'phone', phoneNumber: matched.bridgePhone } : null,
+        transfer: matched?.bridgePhone
+          ? {
+              type: 'phone',
+              phoneNumber: matched.bridgePhone,
+              sequentialFailoverNumbers: matched.sameCategoryFailoverPhones,
+            }
+          : null,
         transferTo: matched?.bridgePhone || null,
+        sameCategoryFailoverPhones: matched?.sameCategoryFailoverPhones || [],
+        sameCategoryBackupLawyers: matched?.sameCategoryBackupLawyers || [],
+        crossCategoryConsentRequired: Boolean(matched?.crossCategoryConsentRequired),
+        crossCategoryPrompt: matched?.crossCategoryPrompt || null,
         lawyerAvailableNow: Boolean(matched?.isAvailableNow),
         matchedLawyer: matched?.matchedLawyer,
         matchedHumanRightsOrgs: matched?.matchedHumanRightsOrgs,
         say: matched?.bridgePhone
-          ? `${lawyerMsg}${orgMsg} Your case reference is ${matched?.caseReference}. Connecting you directly on a live call to your matched available lawyer now. Please stay on the line.`
-          : `${lawyerMsg}${orgMsg} Your case reference is ${matched?.caseReference} and your caller ID is ${matched?.callerIdCode}.`,
+          ? `${lawyerMsg}${orgMsg} Your case reference is ${matched?.caseReference}. Connecting you directly on a live call now. Please stay on the line.`
+          : `${lawyerMsg}${orgMsg} Your case reference is ${matched?.caseReference}. ${matched?.crossCategoryPrompt || ''}`.trim(),
       };
     }
 
@@ -1630,14 +1787,19 @@ export class VoiceService {
     if (dtmf === '7') {
       const matched = await this.connectCallerToLocalLawyerAndHumanRights({
         sessionId: session.id,
-        summary: "Caller pressed Key 7 on Africa's Talking Voice to connect to an available verified local lawyer.",
+        summary: "Caller pressed Key 7 on Africa's Talking Voice for Free Government Legal Aid lawyer.",
+        lawyerTierPreference: 'FREE_GOVERNMENT',
       });
-      if (matched?.bridgePhone) {
+      const dialList =
+        matched?.sameCategoryFailoverPhones && matched.sameCategoryFailoverPhones.length > 0
+          ? matched.sameCategoryFailoverPhones.join(',')
+          : matched?.bridgePhone || '';
+      if (dialList) {
         return [
           '<?xml version="1.0" encoding="UTF-8"?>',
           '<Response>',
-          `<Say>Your JusticeLine case reference is ${escapeXml(matched.caseReference)}. Connecting you live to verified lawyer ${escapeXml(matched.matchedLawyer?.fullLegalName || 'on duty')} in ${escapeXml(matched.matchedLawyer?.area || 'your area')}. Please hold.</Say>`,
-          `<Dial phoneNumbers="${escapeXml(matched.bridgePhone)}" sequential="true"/>`,
+          `<Say>Your JusticeLine case reference is ${escapeXml(matched?.caseReference || '')}. Connecting you live to an available verified Free Government Legal Aid lawyer in ${escapeXml(matched?.matchedLawyer?.area || 'your area')}. If the first lawyer is busy, the system will automatically try the next available lawyer in the same team. Please hold.</Say>`,
+          `<Dial phoneNumbers="${escapeXml(dialList)}" sequential="true"/>`,
           '</Response>',
         ].join('');
       }
