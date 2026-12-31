@@ -324,38 +324,55 @@ export class AiOrchestrationService {
   }
 
   /**
-   * Smart Multi-AI Router:
-   * - For Hausa / African / non-English languages: prioritizes Gemini & NVIDIA Nemotron 3.5 Super VL
-   *   (best multilingual + deep reasoning), shuffling fairly between them with full failover to all others.
-   * - For English / general requests: shuffles/rotates across ALL live configured providers so the platform
-   *   never relies on only one AI, avoids single-provider rate limits, and still fails over automatically.
+   * Language-Specialist & Task-Specialist Multi-AI Router:
+   * Assigns each language & task to the AI provider that excels most at it,
+   * while preserving automatic failover across ALL live providers if any one fails:
+   * - Hausa (ha), Yorùbá (yo), Igbo (ig), Fulfulde (ff): Google Gemini 2.5 Flash FIRST
+   *   (strongest native African-language grammar, diacritics & tonal orthography) -> NVIDIA -> Groq
+   * - French (fr) & Deep Legal Research (LEGAL_RESEARCH): NVIDIA Nemotron 3.5 Super VL 120B FIRST
+   *   (strongest deep multi-statute legal reasoning & French) -> Gemini -> Groq
+   * - English (en) & Nigerian Pidgin (pcm) Live Voice / Citizen Assist: Groq Llama 3.3 70B FIRST
+   *   (sub-second live voice speed & natural everyday Nigerian Pidgin/English) -> Gemini -> NVIDIA
    */
   private selectSmartOrderedProviders(
     candidates: AiProviderCandidate[],
     detectedLang: string,
+    mode?: string,
   ): { ordered: AiProviderCandidate[]; strategy: string } {
     if (candidates.length <= 1) {
       return { ordered: candidates, strategy: 'SINGLE_ACTIVE_PROVIDER' };
     }
 
-    const isNonEnglishAfrican = [
-      'ha', 'hausa', 'ff', 'fulani', 'fulfulde', 'yo', 'yoruba', 'ig', 'igbo', 'pcm', 'pidgin', 'fr', 'tw', 'ee',
-    ].includes(detectedLang.toLowerCase());
+    const lang = detectedLang.toLowerCase();
+    const byKey = (k: AiProviderCandidate['key']) => candidates.filter((c) => c.key === k);
+    const rest = (exclude: AiProviderCandidate['key'][]) =>
+      candidates.filter((c) => !exclude.includes(c.key));
 
-    if (isNonEnglishAfrican) {
-      // Strictly prioritize Google Gemini FIRST for Hausa, Yoruba, Igbo, Pidgin & French
-      // because Gemini delivers the clearest, most natural idiomatic African-language fluency
-      // and proper Hausa orthography (ɓ, ɗ, ƙ, 'y) for accurate rising/falling tonal TTS pronunciation.
-      const gemini = candidates.filter((c) => c.key === 'GEMINI_AI');
-      const nvidia = candidates.filter((c) => c.key === 'NVIDIA_NIM');
-      const others = candidates.filter((c) => c.key !== 'GEMINI_AI' && c.key !== 'NVIDIA_NIM');
+    // 1. Native Nigerian / West African tonal languages -> Google Gemini FIRST
+    if (['ha', 'hausa', 'yo', 'yoruba', 'ig', 'igbo', 'ff', 'fulani', 'fulfulde', 'tw', 'ee'].includes(lang)) {
       return {
-        ordered: [...gemini, ...nvidia, ...others],
-        strategy: `NATIVE_AFRICAN_LANGUAGE_PRIMARY (${detectedLang.toUpperCase()} -> GEMINI_FIRST)`,
+        ordered: [...byKey('GEMINI_AI'), ...byKey('NVIDIA_NIM'), ...byKey('GROQ'), ...rest(['GEMINI_AI', 'NVIDIA_NIM', 'GROQ'])],
+        strategy: `LANGUAGE_SPECIALIST (${lang.toUpperCase()} -> GEMINI_AI_PRIMARY)`,
       };
     }
 
-    // Balanced Smart Shuffle across ALL live configured providers (rotates lead provider + full failover)
+    // 2. French OR Deep Legal Research -> NVIDIA Nemotron 3.5 Super VL 120B FIRST
+    if (lang === 'fr' || lang === 'french' || mode === 'LEGAL_RESEARCH') {
+      return {
+        ordered: [...byKey('NVIDIA_NIM'), ...byKey('GEMINI_AI'), ...byKey('GROQ'), ...rest(['NVIDIA_NIM', 'GEMINI_AI', 'GROQ'])],
+        strategy: `LANGUAGE_SPECIALIST (${(mode === 'LEGAL_RESEARCH' ? 'LEGAL_RESEARCH' : lang).toUpperCase()} -> NVIDIA_NEMOTRON_PRIMARY)`,
+      };
+    }
+
+    // 3. Nigerian Pidgin & Live Conversational English -> Groq Llama 3.3 70B FIRST (ultra-fast voice latency)
+    if (['pcm', 'pidgin', 'en', 'english'].includes(lang)) {
+      return {
+        ordered: [...byKey('GROQ'), ...byKey('GEMINI_AI'), ...byKey('NVIDIA_NIM'), ...rest(['GROQ', 'GEMINI_AI', 'NVIDIA_NIM'])],
+        strategy: `LANGUAGE_SPECIALIST (${lang.toUpperCase()} -> GROQ_ULTRA_FAST_PRIMARY)`,
+      };
+    }
+
+    // Fallback: balanced shuffle across all configured providers
     const offset = (this.roundRobinCursor++ + Math.floor(Math.random() * candidates.length)) % candidates.length;
     const rotated = [...candidates.slice(offset), ...candidates.slice(0, offset)];
     return {
@@ -365,13 +382,14 @@ export class AiOrchestrationService {
   }
 
   /**
-   * Executes an AI completion with smart language routing, balanced shuffling, and automatic failover.
+   * Executes an AI completion with language-specialist routing and automatic failover.
    */
   private async executeWithAiFailover(
     systemPrompt: string,
     userPrompt: string,
     history: Array<{ role: 'user' | 'assistant'; content: string }> = [],
     detectedLang = 'en',
+    mode?: string,
   ): Promise<{
     providerStatus: StructuredLegalResponse['providerStatus'];
     providerUsed: string | null;
@@ -390,7 +408,11 @@ export class AiOrchestrationService {
       };
     }
 
-    const { ordered: candidates, strategy } = this.selectSmartOrderedProviders(rawCandidates, detectedLang);
+    const { ordered: candidates, strategy } = this.selectSmartOrderedProviders(
+      rawCandidates,
+      detectedLang,
+      mode,
+    );
 
     const attempts: Array<{ provider: string; status: string }> = [];
     for (const cand of candidates) {
@@ -564,6 +586,7 @@ export class AiOrchestrationService {
       userPrompt,
       dto.conversationHistory || [],
       detectedLang,
+      dto.mode,
     );
 
     let explanation = aiRun.content || '';

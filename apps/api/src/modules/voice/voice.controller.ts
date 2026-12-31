@@ -59,6 +59,34 @@ export class VoiceController {
     return this.voiceService.handleVonageWebhook(body, mode, lang);
   }
 
+  // 4b. Automatic Zero-Drop Conference Failover Webhook (dials next same-category lawyer if busy/unanswered)
+  @Public()
+  @Post('vonage/conference-failover')
+  vonageConferenceFailover(
+    @Query() query: { conf?: string; phones?: string; attempt?: string; caseRef?: string },
+    @Body() body: { status?: string },
+  ) {
+    return this.voiceService.handleVonageConferenceFailover(query, body);
+  }
+
+  // 4c. Instant Live Conference Bridge (connects complainer + verified lawyer into the same live conference room)
+  @ApiBearerAuth()
+  @RequirePermissions(PermissionCode.CALL_MANAGE)
+  @Post('conference/bridge')
+  bridgeLiveConference(
+    @Req() req: { user?: any },
+    @Body()
+    body: {
+      complainerPhone: string;
+      lawyerPhone: string;
+      backupLawyerPhones?: string[];
+      caseReference?: string;
+      language?: string;
+    },
+  ) {
+    return this.voiceService.bridgeLiveConferenceCall(req.user, body);
+  }
+
   // Admin-Only Live Outbound AI Phone Call (Calls verified admin/lawyer handset via Vonage)
   @ApiBearerAuth()
   @RequirePermissions(PermissionCode.CALL_MANAGE)

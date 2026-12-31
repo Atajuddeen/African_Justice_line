@@ -1502,12 +1502,21 @@ export class VoiceService {
 
     if ((res as any).action === 'BRIDGE_CALL' && (res as any).transferTo) {
       const confRoom = (res as any).conferenceRoom || `JL-CONF-${Date.now()}`;
-      // Dial the matched verified lawyer into the SAME live Vonage conference room so caller & lawyer speak together!
-      void this.inviteLawyerIntoVonageConference(
-        confRoom,
-        String((res as any).transferTo),
-        `JusticeLine Africa live conference referral. Case ${(res as any).caseReference || ''}. Caller ${(res as any).callerIdCode || ''}. Connecting you to the complainer now.`,
-      );
+      const failoverList: string[] = Array.isArray((res as any).sameCategoryFailoverPhones)
+        ? (res as any).sameCategoryFailoverPhones
+        : [String((res as any).transferTo)];
+      // AWAIT outbound Vonage conference dial (3s cap) so serverless NEVER drops the lawyer leg before Vonage receives it!
+      await Promise.race([
+        this.inviteLawyerIntoVonageConference(
+          confRoom,
+          failoverList,
+          0,
+          `JusticeLine Africa live conference referral. Case ${(res as any).caseReference || ''}. Caller ${(res as any).callerIdCode || ''}. Connecting you to the complainer now without cutting off.`,
+          String((res as any).caseReference || ''),
+        ),
+        new Promise((resolve) => setTimeout(resolve, 3500)),
+      ]);
+      // Keep the complainer safely inside the live conference room (endOnExit: false) so they are NEVER cut off while the lawyer answers or fails over!
       ncco.push({
         action: 'conversation',
         name: confRoom,
@@ -1534,17 +1543,25 @@ export class VoiceService {
 
   /**
    * Dials the matched available verified lawyer into the live Vonage conference room
-   * so the complainer and lawyer are connected live on a conference call together.
+   * with automatic same-category failover (if Lawyer #1 is busy/unanswered/switched off,
+   * Vonage calls /voice/vonage/conference-failover and dials Lawyer #2 into the EXACT SAME
+   * conference room while the complainer stays connected without ever being cut off!).
    */
   private async inviteLawyerIntoVonageConference(
     conferenceRoom: string,
-    lawyerPhone: string,
+    failoverPhones: string[],
+    attemptIndex: number,
     briefAnnouncement: string,
-  ) {
+    caseReference = '',
+  ): Promise<{ ok: boolean; dialedPhone?: string; callUuid?: string }> {
     try {
-      const vg = await this.settings.getDecryptedProviderConfig('VONAGE_VOICE');
-      if (!vg?.applicationId || !vg?.privateKey) return;
+      const targetPhone = failoverPhones[attemptIndex];
+      if (!targetPhone) return { ok: false };
 
+      const vg = await this.settings.getDecryptedProviderConfig('VONAGE_VOICE');
+      if (!vg?.applicationId || !vg?.privateKey) return { ok: false };
+
+      const cfg = loadAppConfig();
       const now = Math.floor(Date.now() / 1000);
       const b64u = (s: string) => Buffer.from(s).toString('base64url');
       const header = b64u(JSON.stringify({ typ: 'JWT', alg: 'RS256' }));
@@ -1561,10 +1578,14 @@ export class VoiceService {
         .sign('RSA-SHA256', Buffer.from(`${header}.${payload}`), pem)
         .toString('base64url');
       const jwt = `${header}.${payload}.${signature}`;
-      const toDigits = normalizeAfricanPhone(lawyerPhone).replace(/^\+/, '');
-      const fromDigits = (vg.phoneNumber ? normalizeAfricanPhone(String(vg.phoneNumber)) : '12345678901').replace(/^\+/, '');
+      const toDigits = normalizeAfricanPhone(targetPhone).replace(/^\+/, '');
+      const fromDigits = (
+        vg.phoneNumber ? normalizeAfricanPhone(String(vg.phoneNumber)) : '12345678901'
+      ).replace(/^\+/, '');
 
-      await fetch('https://api.nexmo.com/v1/calls', {
+      const failoverEventUrl = `${cfg.apiUrl.replace(/\/+$/, '')}/api/v1/voice/vonage/conference-failover?conf=${encodeURIComponent(conferenceRoom)}&phones=${encodeURIComponent(failoverPhones.join(','))}&attempt=${attemptIndex}&caseRef=${encodeURIComponent(caseReference)}`;
+
+      const res = await fetch('https://api.nexmo.com/v1/calls', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${jwt}`,
@@ -1573,15 +1594,130 @@ export class VoiceService {
         body: JSON.stringify({
           to: [{ type: 'phone', number: toDigits }],
           from: { type: 'phone', number: fromDigits },
+          ringing_timer: 25,
+          event_url: [failoverEventUrl],
+          event_method: 'POST',
           ncco: [
             { action: 'talk', text: briefAnnouncement, premium: true, language: 'en-GB' },
             { action: 'conversation', name: conferenceRoom, startOnEnter: true, endOnExit: false },
           ],
         }),
       });
+      const data = (await res.json().catch(() => ({}))) as { uuid?: string };
+      return { ok: res.ok, dialedPhone: targetPhone, callUuid: data.uuid };
     } catch {
-      // Non-fatal: caller remains safely in conference room while referral is logged in DB
+      return { ok: false };
     }
+  }
+
+  /**
+   * Automatic Zero-Drop Conference Failover Handler:
+   * Called by Vonage when Lawyer #1 is busy, unanswered, rejected, or switched off.
+   * Immediately dials the next same-category verified lawyer into the SAME live conference room
+   * while the complainer stays on the line uninterrupted.
+   */
+  async handleVonageConferenceFailover(
+    query: { conf?: string; phones?: string; attempt?: string; caseRef?: string },
+    body: { status?: string },
+  ) {
+    const status = String(body?.status || '').toLowerCase();
+    const shouldFailover = ['busy', 'unanswered', 'rejected', 'timeout', 'failed'].includes(status);
+    if (!shouldFailover || !query.conf || !query.phones) {
+      return { ok: true, status, action: 'NO_FAILOVER_NEEDED' };
+    }
+
+    const phones = query.phones
+      .split(',')
+      .map((p) => p.trim())
+      .filter(Boolean);
+    const nextAttempt = Number(query.attempt || 0) + 1;
+    if (nextAttempt >= phones.length) {
+      return { ok: true, status, action: 'ALL_SAME_CATEGORY_LAWYERS_TRIED' };
+    }
+
+    const dial = await this.inviteLawyerIntoVonageConference(
+      query.conf,
+      phones,
+      nextAttempt,
+      `JusticeLine Africa automatic failover conference referral. Case ${query.caseRef || ''}. The previous lawyer was unavailable. Connecting you live to the complainer now.`,
+      query.caseRef || '',
+    );
+    return {
+      ok: dial.ok,
+      status,
+      action: 'FAILOVER_DIALED_NEXT_LAWYER',
+      conferenceRoom: query.conf,
+      nextAttempt,
+      dialedPhone: dial.dialedPhone,
+      callUuid: dial.callUuid,
+    };
+  }
+
+  /**
+   * Instant 2-Way / 3-Way Live Conference Bridge (Admin/Staff):
+   * Calls BOTH the complainer's phone AND the matched verified lawyer's phone (with automatic
+   * same-category failover) and joins both into the exact same live Vonage conference room!
+   */
+  async bridgeLiveConferenceCall(
+    actor: { userId?: string } | undefined,
+    dto: {
+      complainerPhone: string;
+      lawyerPhone: string;
+      backupLawyerPhones?: string[];
+      caseReference?: string;
+      language?: string;
+    },
+  ) {
+    if (!dto.complainerPhone || !dto.lawyerPhone) {
+      throw new BadRequestException('Both complainerPhone and lawyerPhone are required.');
+    }
+    const confRoom = `JL-CONF-${(dto.caseReference || Date.now().toString()).replace(/[^A-Za-z0-9_-]/g, '')}`;
+    const lawyerChain = [dto.lawyerPhone, ...(dto.backupLawyerPhones || [])].map((p) =>
+      normalizeAfricanPhone(p),
+    );
+    const complainerNormalized = normalizeAfricanPhone(dto.complainerPhone);
+
+    // Dial complainer into conference room AND dial primary lawyer (with automatic failover) into the SAME room!
+    const [complainerLeg, lawyerLeg] = await Promise.all([
+      this.inviteLawyerIntoVonageConference(
+        confRoom,
+        [complainerNormalized],
+        0,
+        'Welcome to JusticeLine Africa live conference bridge. Please stay on the line; we are connecting you directly to your verified lawyer now without cutting off.',
+        dto.caseReference || '',
+      ),
+      this.inviteLawyerIntoVonageConference(
+        confRoom,
+        lawyerChain,
+        0,
+        `JusticeLine Africa urgent live conference call. Case ${dto.caseReference || 'Direct Referral'}. Connecting you directly to the complainer now.`,
+        dto.caseReference || '',
+      ),
+    ]);
+
+    await this.prisma.auditLog.create({
+      data: {
+        actorId: actor?.userId || null,
+        action: 'VOICE_LIVE_CONFERENCE_BRIDGED',
+        resourceType: 'CALL_SESSION',
+        resourceId: confRoom,
+        metadata: {
+          conferenceRoom: confRoom,
+          complainerPhone: complainerNormalized,
+          lawyerChain,
+          complainerOk: complainerLeg.ok,
+          lawyerOk: lawyerLeg.ok,
+        },
+      },
+    });
+
+    return {
+      ok: complainerLeg.ok || lawyerLeg.ok,
+      conferenceRoom: confRoom,
+      complainerLeg,
+      lawyerLeg,
+      failoverChain: lawyerChain,
+    };
   }
 
   /**
