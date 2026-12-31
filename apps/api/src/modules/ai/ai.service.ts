@@ -325,21 +325,15 @@ export class AiOrchestrationService {
     );
 
     if (isNonEnglishAfrican) {
-      // Tier 1 for Hausa & African languages: Google Gemini + NVIDIA Nemotron 3.5 Super VL (shuffled)
-      const specialistKeys = new Set(['GEMINI_AI', 'NVIDIA_NIM']);
-      const specialists = candidates.filter((c) => specialistKeys.has(c.key));
-      const others = candidates.filter((c) => !specialistKeys.has(c.key));
-      if (specialists.length > 1) {
-        const shift = this.roundRobinCursor++ % specialists.length;
-        const rotatedSpecialists = [...specialists.slice(shift), ...specialists.slice(0, shift)];
-        return {
-          ordered: [...rotatedSpecialists, ...others],
-          strategy: `MULTILINGUAL_SPECIALIST_SHUFFLE (${detectedLang.toUpperCase()})`,
-        };
-      }
+      // Strictly prioritize Google Gemini FIRST for Hausa, Yoruba, Igbo, Pidgin & French
+      // because Gemini delivers the clearest, most natural idiomatic African-language fluency
+      // and proper Hausa orthography (ɓ, ɗ, ƙ, 'y) for accurate rising/falling tonal TTS pronunciation.
+      const gemini = candidates.filter((c) => c.key === 'GEMINI_AI');
+      const nvidia = candidates.filter((c) => c.key === 'NVIDIA_NIM');
+      const others = candidates.filter((c) => c.key !== 'GEMINI_AI' && c.key !== 'NVIDIA_NIM');
       return {
-        ordered: [...specialists, ...others],
-        strategy: `MULTILINGUAL_SPECIALIST_ROUTING (${detectedLang.toUpperCase()})`,
+        ordered: [...gemini, ...nvidia, ...others],
+        strategy: `NATIVE_AFRICAN_LANGUAGE_PRIMARY (${detectedLang.toUpperCase()} -> GEMINI_FIRST)`,
       };
     }
 
@@ -512,13 +506,13 @@ export class AiOrchestrationService {
     const detectedLang = this.detectLanguage(dto.preferredLanguage, dto.prompt);
     const langInstruction =
       detectedLang === 'ha' || detectedLang === 'hausa'
-        ? 'IMPORTANT: The user is communicating in HAUSA. Respond clearly, respectfully, and naturally in simple everyday Hausa so someone who does not read English understands completely, while keeping official Nigerian Act titles, section numbers, and NGN penalty amounts accurate.'
+        ? 'IMPORTANT HAUSA LANGUAGE RULE: The user is communicating in HAUSA. Write in pure, natural, idiomatic Standard Hausa (Kano/Katsina dialect) — NEVER literal word-for-word English translation. Use proper Hausa orthography with hooked letters (ɓ, ɗ, ƙ, ƴ/\'y), natural short sentences, and clear punctuation (commas, full stops, question marks) so Hausa text-to-speech pronounces rising and falling tones (karin sauti) accurately and respectfully. Keep official Nigerian Act names, section numbers, and NGN penalty amounts exact.'
         : detectedLang === 'yo'
-          ? 'IMPORTANT: Respond clearly and respectfully in everyday Yoruba while keeping official Act titles and section numbers accurate.'
+          ? 'IMPORTANT YORUBA LANGUAGE RULE: Respond in pure, natural, idiomatic Yoruba with proper tonal diacritics (à, á, è, é, ẹ, ọ, ṣ) so Yoruba rising/falling tones are pronounced clearly, while keeping official Act titles and section numbers exact.'
           : detectedLang === 'ig'
-            ? 'IMPORTANT: Respond clearly and respectfully in everyday Igbo while keeping official Act titles and section numbers accurate.'
+            ? 'IMPORTANT IGBO LANGUAGE RULE: Respond in pure, natural, idiomatic Igbo with proper orthography (ị, ọ, ụ, ṅ) so pronunciation is clear, while keeping official Act titles and section numbers exact.'
             : detectedLang === 'fr'
-              ? 'IMPORTANT: Respond clearly and respectfully in French while keeping official Act titles and section numbers accurate.'
+              ? 'IMPORTANT: Respond clearly, naturally, and respectfully in French while keeping official Act titles and section numbers accurate.'
               : '';
 
     const systemPrompt = [

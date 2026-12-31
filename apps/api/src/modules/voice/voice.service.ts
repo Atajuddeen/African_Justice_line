@@ -412,7 +412,7 @@ export class VoiceService {
       return { required: true, reason: 'Caller explicitly requested lawyer assistance via Key 7.' };
     }
     const LAWYER_NEEDED_REGEX =
-      /\b(rape|raped|raping|sexual|assault|defile|child|minor|abuse|abused|molest|arrest|arrested|detain|detained|detention|bail|police|torture|beat|beaten|violence|domestic|traffick|extort|extortion|bribe|court|charge|charged|criminal|summons|warrant|seizure|impound|evict|eviction|threat|kill|danger|emergency|urgent|rights|violation|lawyer|barrister|counsel|legal aid|human rights|harass|dismissal|unlawful)\b/i;
+      /\b(rape|raped|raping|sexual|assault|defile|child|minor|abuse|abused|molest|arrest|arrested|detain|detained|detention|bail|police|torture|beat|beaten|violence|domestic|traffick|extort|extortion|bribe|court|charge|charged|criminal|summons|warrant|seizure|impound|evict|eviction|threat|kill|danger|emergency|urgent|rights|violation|lawyer|barrister|counsel|legal aid|human rights|harass|dismissal|unlawful|fyade|fyaɗe|lauya|dan sanda|ɗan sanda|kama ni|zalunci|kotu|bashi|yaro|yara|cin zarafi|taimako)\b/i;
     if (LAWYER_NEEDED_REGEX.test(text)) {
       return {
         required: true,
@@ -1009,17 +1009,24 @@ export class VoiceService {
    */
   async handleRegionalJsonVoiceWebhook(
     providerKey: 'VOICEBIP_VOICE' | 'NINEBITS_VOICE' | 'INFOBIP_VOICE' | 'VONAGE_VOICE',
-    body: {
-      callId?: string;
-      from?: string;
-      callerNumber?: string;
-      text?: string;
-      speech?: string;
-      digits?: string;
-    },
+    rawBody: Record<string, any>,
   ) {
     await this.assertConcurrencyCapacity(MAX_CONCURRENT_CALLS);
-    const caller = body.from || body.callerNumber || 'unknown';
+    // Support both direct webhook payloads AND Voicebip tool-call payloads ({ arguments / parameters })
+    const args =
+      (rawBody?.arguments && typeof rawBody.arguments === 'object' ? rawBody.arguments : null) ||
+      (rawBody?.parameters && typeof rawBody.parameters === 'object' ? rawBody.parameters : null) ||
+      rawBody ||
+      {};
+    const body = {
+      callId: rawBody?.callId || rawBody?.call_id || args?.callId,
+      from: rawBody?.from || rawBody?.callerNumber || rawBody?.caller || args?.from,
+      text: args?.text ?? rawBody?.text,
+      speech: args?.speech ?? rawBody?.speech ?? rawBody?.transcript,
+      digits: args?.digits ?? rawBody?.digits,
+    };
+
+    const caller = body.from || 'unknown';
     const providerCallId =
       body.callId || `${providerKey}_${crypto.randomBytes(8).toString('hex')}`;
 
@@ -1030,14 +1037,19 @@ export class VoiceService {
         callerPhone: caller,
       });
 
-    const speech = (body.text || body.speech || '').trim();
-    const digit = (body.digits || '').trim();
+    const speech = String(body.text || body.speech || '').trim();
+    const digit = String(body.digits || '').trim();
+    const speechWantsLawyer =
+      Boolean(speech) &&
+      /\b(connect.*lawyer|call.*lawyer|speak.*lawyer|need.*lawyer|want.*lawyer|transfer.*lawyer|haɗa ni da lauya|hada ni da lauya|ina buƙatar lauya|ina bukatar lauya|rape|raped|fyade|fyaɗe)\b/i.test(
+        speech,
+      );
 
-    if (digit === '7') {
+    if (digit === '7' || speechWantsLawyer) {
       const matched = await this.connectCallerToLocalLawyerAndHumanRights({
         sessionId: session.id,
         areaHint: speech || undefined,
-        summary: speech || `Offline phone caller pressed Key 7 on ${providerKey} for local lawyer & human rights connection.`,
+        summary: speech || `Offline phone caller requested direct lawyer connection on ${providerKey}.`,
       });
       if (matched && matched.lawyerRequired === false) {
         return {
@@ -1063,12 +1075,13 @@ export class VoiceService {
         caseReference: matched?.caseReference,
         referralId: matched?.referralId,
         action: matched?.bridgePhone ? 'BRIDGE_CALL' : 'SAY',
+        transfer: matched?.bridgePhone ? { type: 'phone', phoneNumber: matched.bridgePhone } : null,
         transferTo: matched?.bridgePhone || null,
         lawyerAvailableNow: Boolean(matched?.isAvailableNow),
         matchedLawyer: matched?.matchedLawyer,
         matchedHumanRightsOrgs: matched?.matchedHumanRightsOrgs,
         say: matched?.bridgePhone
-          ? `${lawyerMsg}${orgMsg} Your case reference is ${matched?.caseReference}. Connecting you live to your matched available lawyer now. Please hold.`
+          ? `${lawyerMsg}${orgMsg} Your case reference is ${matched?.caseReference}. Connecting you directly on a live call to your matched available lawyer now. Please stay on the line.`
           : `${lawyerMsg}${orgMsg} Your case reference is ${matched?.caseReference} and your caller ID is ${matched?.callerIdCode}.`,
       };
     }
