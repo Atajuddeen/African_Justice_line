@@ -1,13 +1,16 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import { Mic, MicOff, Volume2, VolumeX, LogOut, Globe } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Mic, MicOff, Volume2, VolumeX, LogOut, Globe, Loader2 } from 'lucide-react';
+import { API_BASE } from '@/lib/api';
 
 export const UI_LANGUAGES = [
   { code: 'en', label: 'English', speechLang: 'en-NG' },
   { code: 'ha', label: 'Hausa', speechLang: 'ha-NG' },
   { code: 'yo', label: 'Yorùbá', speechLang: 'yo-NG' },
   { code: 'ig', label: 'Igbo', speechLang: 'ig-NG' },
+  { code: 'ff', label: 'Fulfulde (Fulani)', speechLang: 'ha-NG' },
+  { code: 'pcm', label: 'Nigerian Pidgin', speechLang: 'en-NG' },
   { code: 'fr', label: 'Français', speechLang: 'fr-FR' },
 ] as const;
 
@@ -149,41 +152,110 @@ export function VoiceMicButton({
 }
 
 /**
- * Browser Text-to-Speech Read-Aloud button for low-literacy & accessibility support.
+ * Human-Like Native Nigerian Voice Read-Aloud button.
+ * Calls the backend Gemini 2.5 Flash TTS endpoint for warm, authentic human speech in
+ * Hausa, Yoruba, Igbo, Fulfulde, Nigerian Pidgin & English, with offline browser TTS fallback.
  */
-export function ReadAloudButton({ text, label = 'Listen' }: { text: string; label?: string }) {
+export function ReadAloudButton({
+  text,
+  label = 'Listen',
+  language,
+}: {
+  text: string;
+  label?: string;
+  language?: string;
+}) {
   const [speaking, setSpeaking] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const blobUrlRef = useRef<string | null>(null);
 
-  function toggle() {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    if (speaking) {
+  function stopAudio() {
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.currentTime = 0;
+      audioRef.current = null;
+    }
+    if (blobUrlRef.current) {
+      URL.revokeObjectURL(blobUrlRef.current);
+      blobUrlRef.current = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
-      setSpeaking(false);
+    }
+    setSpeaking(false);
+    setLoading(false);
+  }
+
+  useEffect(() => {
+    return () => stopAudio();
+  }, []);
+
+  async function toggle() {
+    if (typeof window === 'undefined') return;
+    if (speaking || loading) {
+      stopAudio();
       return;
     }
-    window.speechSynthesis.cancel();
-    const utter = new SpeechSynthesisUtterance(text);
-    const currentLang = getStoredLanguage();
-    const match = UI_LANGUAGES.find((l) => l.code === currentLang);
-    utter.lang = match?.speechLang || 'en-NG';
-    utter.onend = () => setSpeaking(false);
-    utter.onerror = () => setSpeaking(false);
-    setSpeaking(true);
-    window.speechSynthesis.speak(utter);
+
+    const activeLang = language || getStoredLanguage();
+    setLoading(true);
+    try {
+      const res = await fetch(`${API_BASE}/voice/tts/preview`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: String(text || '').slice(0, 600),
+          language: activeLang,
+          rate: 24000,
+        }),
+      });
+      if (!res.ok) throw new Error(`TTS_${res.status}`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      blobUrlRef.current = url;
+      const audio = new Audio(url);
+      audioRef.current = audio;
+      audio.onended = () => stopAudio();
+      audio.onerror = () => stopAudio();
+      setLoading(false);
+      setSpeaking(true);
+      await audio.play();
+      return;
+    } catch {
+      // Offline / fallback to browser speechSynthesis
+      setLoading(false);
+      if (!('speechSynthesis' in window)) return;
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(text);
+      const match = UI_LANGUAGES.find((l) => l.code === activeLang);
+      utter.lang = match?.speechLang || 'en-NG';
+      utter.onend = () => setSpeaking(false);
+      utter.onerror = () => setSpeaking(false);
+      setSpeaking(true);
+      window.speechSynthesis.speak(utter);
+    }
   }
 
   return (
     <button
       type="button"
       onClick={toggle}
+      title="Listen in natural human voice (Hausa, Yorùbá, Igbo, Fulfulde, Pidgin & English)"
       className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
-        speaking
+        speaking || loading
           ? 'border-brand-700 bg-brand-50 text-brand-800'
           : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
       }`}
     >
-      {speaking ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5 text-brand-700" />}
-      {speaking ? 'Stop Audio' : label}
+      {loading ? (
+        <Loader2 className="h-3.5 w-3.5 animate-spin text-brand-700" />
+      ) : speaking ? (
+        <VolumeX className="h-3.5 w-3.5" />
+      ) : (
+        <Volume2 className="h-3.5 w-3.5 text-brand-700" />
+      )}
+      {loading ? 'Preparing voice...' : speaking ? 'Stop Audio' : label}
     </button>
   );
 }

@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Header, Headers, Param, Post, Query, Req } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Header, Headers, Param, Post, Query, Req, Res } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { PermissionCode } from '@justiceline/contracts';
 import { Public, RequirePermissions } from '../../common/guards/auth.guard';
@@ -166,5 +166,61 @@ export class VoiceController {
   @Get('sessions/:sessionId/record')
   getCallRecord(@Param('sessionId') sessionId: string) {
     return this.voiceService.getCallRecordFile(sessionId);
+  }
+
+  // Human-Like Native Nigerian Voice Audio Endpoints (Gemini 2.5 Flash TTS)
+  // Exact 8 kHz mono 16-bit PCM .wav — ready for Voicebip Greeting Audio URL, Vonage stream, & Twilio Play
+  @Public()
+  @Get('tts/greeting.wav')
+  async getHumanGreetingWav(
+    @Query('lang') lang: string,
+    @Query('rate') rate: string,
+    @Res() res: any,
+  ) {
+    const sampleRate: 8000 | 24000 = rate === '24000' ? 24000 : 8000;
+    const text = this.voiceService.getStaticGreetingText(lang || 'en');
+    const wav = await this.voiceService.synthesizeHumanSpeechWav(text, lang || 'en', sampleRate);
+    res.setHeader('Content-Type', 'audio/wav');
+    res.setHeader('Content-Length', String(wav.length));
+    res.setHeader('Cache-Control', 'public, max-age=86400, s-maxage=86400, stale-while-revalidate=604800');
+    return res.send(wav);
+  }
+
+  @Public()
+  @Get('tts/speak.wav')
+  async getSignedHumanSpeechWav(
+    @Query('text') text: string,
+    @Query('lang') lang: string,
+    @Query('rate') rate: string,
+    @Query('sig') sig: string,
+    @Res() res: any,
+  ) {
+    const sampleRate: 8000 | 24000 = rate === '24000' ? 24000 : 8000;
+    if (!this.voiceService.verifySignedTtsSignature(text || '', lang || 'en', sampleRate, sig || '')) {
+      throw new BadRequestException('Invalid or expired voice audio signature.');
+    }
+    const wav = await this.voiceService.synthesizeHumanSpeechWav(text, lang || 'en', sampleRate);
+    res.setHeader('Content-Type', 'audio/wav');
+    res.setHeader('Content-Length', String(wav.length));
+    res.setHeader('Cache-Control', 'public, max-age=86400, s-maxage=86400');
+    return res.send(wav);
+  }
+
+  @Public()
+  @Post('tts/preview')
+  async synthesizeWebHumanPreview(
+    @Body() body: { text: string; language?: string; rate?: number },
+    @Res() res: any,
+  ) {
+    const sampleRate: 8000 | 24000 = body?.rate === 8000 ? 8000 : 24000;
+    const wav = await this.voiceService.synthesizeHumanSpeechWav(
+      body?.text || '',
+      body?.language || 'en',
+      sampleRate,
+    );
+    res.setHeader('Content-Type', 'audio/wav');
+    res.setHeader('Content-Length', String(wav.length));
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    return res.send(wav);
   }
 }

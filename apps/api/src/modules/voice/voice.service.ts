@@ -1480,8 +1480,24 @@ export class VoiceService {
         ? 'Welcome to JusticeLine Africa Lawyer Research and Evidence Assistant. Speak your legal research question, statutory penalty check, or evidence question after the beep, and our verified Nigerian statutory AI will answer you live.'
         : res.say;
 
+    const detectedVoiceLang = String(
+      (res as any).selectedLanguage || lang || 'en',
+    ).toLowerCase();
+    const geminiCfg = await this.settings.getDecryptedProviderConfig('GEMINI_AI');
+    const useHumanAudioStream = Boolean(geminiCfg && geminiCfg.enabled !== false && geminiCfg.apiKey);
+
     const ncco: Array<Record<string, unknown>> = [
-      { action: 'talk', text: spokenText, bargeIn: true, premium: true, language: 'en-GB' },
+      useHumanAudioStream
+        ? {
+            action: 'stream',
+            streamUrl: [
+              isInitialGreeting && mode !== 'LAWYER_RESEARCH' && mode !== 'EVIDENCE_PREP'
+                ? `${cfg.apiUrl.replace(/\/+$/, '')}/api/v1/voice/tts/greeting.wav?lang=${encodeURIComponent(detectedVoiceLang)}`
+                : this.buildSignedTtsUrl(spokenText, detectedVoiceLang, 8000),
+            ],
+            bargeIn: true,
+          }
+        : { action: 'talk', text: spokenText, bargeIn: true, premium: true, language: 'en-GB' },
     ];
 
     if ((res as any).action === 'BRIDGE_CALL' && (res as any).transferTo) {
@@ -2176,5 +2192,210 @@ export class VoiceService {
       orderBy: { startedAt: 'desc' },
       take: 25,
     });
+  }
+
+  // ---------------------------------------------------------------------------
+  // HUMAN-LIKE NATIVE NIGERIAN VOICE TTS ENGINE (Gemini 2.5 Flash Preview TTS)
+  // Generates warm, natural human speech in Hausa, Yoruba, Igbo, Fulfulde,
+  // Nigerian Pidgin & Nigerian English as 8kHz telecom WAV or 24kHz HD WAV.
+  // ---------------------------------------------------------------------------
+  private readonly ttsAudioCache = new Map<string, Buffer>();
+
+  private getTtsSigningSecret(): string {
+    const cfg = loadAppConfig();
+    return crypto
+      .createHash('sha256')
+      .update(`${cfg.jwtSecret || 'justiceline-tts-secret'}::human-voice-v1`)
+      .digest('hex');
+  }
+
+  buildSignedTtsUrl(text: string, lang = 'en', rate: 8000 | 24000 = 8000): string {
+    const cfg = loadAppConfig();
+    const cleanText = String(text || '')
+      .replace(/[*#_`]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 600);
+    const cleanLang = String(lang || 'en').trim().toLowerCase();
+    const sig = crypto
+      .createHmac('sha256', this.getTtsSigningSecret())
+      .update(`${cleanLang}|${rate}|${cleanText}`)
+      .digest('hex')
+      .slice(0, 24);
+    const base = cfg.apiUrl.replace(/\/+$/, '');
+    return `${base}/api/v1/voice/tts/speak.wav?lang=${encodeURIComponent(cleanLang)}&rate=${rate}&text=${encodeURIComponent(cleanText)}&sig=${sig}`;
+  }
+
+  verifySignedTtsSignature(text: string, lang: string, rate: number, sig: string): boolean {
+    if (!sig || !text) return false;
+    const expected = crypto
+      .createHmac('sha256', this.getTtsSigningSecret())
+      .update(`${String(lang || 'en').trim().toLowerCase()}|${rate}|${text}`)
+      .digest('hex')
+      .slice(0, 24);
+    return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(sig.slice(0, 24).padEnd(24, '0')));
+  }
+
+  getStaticGreetingText(lang = 'en'): string {
+    const l = String(lang || 'en').trim().toLowerCase();
+    if (l === 'ha' || l === 'hausa') {
+      return 'Barka da zuwa JusticeLine Africa. Kare hakkin yara shi ne babban fifikonmu, da taimakon shari’a ga kowa. Idan yaro ko wani yana cikin hatsari yanzu, kira 1 1 2. Kafin mu ci gaba, don Allah faɗi sunanka, jiharka, da ƙorafinka.';
+    }
+    if (l === 'yo' || l === 'yoruba') {
+      return 'Ẹ káàbọ̀ sí JusticeLine Africa. Ààbò ọmọdé ni ìṣáájú wa, pẹ̀lú ìrànlọ́wọ́ òfin fún gbogbo ènìyàn. Tí ọmọdé tàbí ẹnikẹ́ni bá wà nínú ewu lẹ́sẹ̀kẹsẹ̀, pe 1 1 2. Kí a tó tẹ̀síwájú, jọ̀wọ́ sọ orúkọ rẹ, ìpínlẹ̀ rẹ, àti ẹ̀sùn rẹ.';
+    }
+    if (l === 'ig' || l === 'igbo') {
+      return 'Nnọọ na JusticeLine Africa. Nchedo ụmụaka bụ ihe mbụ anyị na-ebute ụzọ, yana enyemaka iwu maka mmadụ niile. Ọ bụrụ na nwa ma ọ bụ onye ọ bụla nọ n’ihe ize ndụ ugbu a, kpọọ 1 1 2. Tupu anyị gaa n’ihu, biko kwuo aha gị, steeti gị, na mkpesa gị.';
+    }
+    if (l === 'ff' || l === 'fulani' || l === 'fulfulde') {
+      return 'A jaɓɓaama e JusticeLine Africa. Reenugol sukaaɓe woni arandeejum amin, e ballal sariya ngam yimɓe fuu. So ɓiɗɗo walla goɗɗo woni e kulol jooni, noddu 1 1 2. Hadde en jokkude, tiiɗno haal innde maa, diiwal maa, e haala maa.';
+    }
+    if (l === 'pcm' || l === 'pidgin') {
+      return 'Welcome to JusticeLine Africa. Child protection na our number one priority, plus legal help for everybody. If pikin or anybody dey inside danger right now, hang up call 1 1 2. Before we continue, abeg tell us your name, your state, and wetin happen.';
+    }
+    return 'Welcome to JusticeLine Africa — Child Protection First and Legal Assistance for All. If a child or anyone is in immediate danger, dial 1 1 2. You can speak English, Hausa, Yoruba, Igbo, Fulfulde, or Pidgin. Before we proceed, please tell me your name, your state, and your complaint.';
+  }
+
+  /**
+   * Converts raw 24kHz 16-bit signed mono PCM (from Gemini TTS) into a standard
+   * RIFF WAV file at either 24kHz (HD web audio) or 8kHz (exact telecom PCM WAV
+   * required by Voicebip Greeting Audio URL, Vonage stream, and Twilio Play).
+   */
+  private pcm24kToWavBuffer(pcm24k: Buffer, targetRate: 8000 | 24000 = 8000): Buffer {
+    let pcmOut = pcm24k;
+    if (targetRate === 8000) {
+      // Exact 3:1 integer decimation with 3-tap low-pass smoothing for clean telephone voice
+      const totalSamples24k = Math.floor(pcm24k.length / 2);
+      const totalSamples8k = Math.floor(totalSamples24k / 3);
+      pcmOut = Buffer.alloc(totalSamples8k * 2);
+      for (let i = 0; i < totalSamples8k; i++) {
+        const idx = i * 3;
+        const s0 = pcm24k.readInt16LE(Math.max(0, idx - 1) * 2);
+        const s1 = pcm24k.readInt16LE(idx * 2);
+        const s2 = pcm24k.readInt16LE(Math.min(totalSamples24k - 1, idx + 1) * 2);
+        const filtered = Math.max(-32768, Math.min(32767, (s0 + s1 * 2 + s2) >> 2));
+        pcmOut.writeInt16LE(filtered, i * 2);
+      }
+    }
+
+    const numChannels = 1;
+    const bitsPerSample = 16;
+    const byteRate = (targetRate * numChannels * bitsPerSample) / 8;
+    const blockAlign = (numChannels * bitsPerSample) / 8;
+    const dataSize = pcmOut.length;
+    const header = Buffer.alloc(44);
+    header.write('RIFF', 0);
+    header.writeUInt32LE(36 + dataSize, 4);
+    header.write('WAVE', 8);
+    header.write('fmt ', 12);
+    header.writeUInt32LE(16, 16); // PCM chunk size
+    header.writeUInt16LE(1, 20); // PCM format
+    header.writeUInt16LE(numChannels, 22);
+    header.writeUInt32LE(targetRate, 24);
+    header.writeUInt32LE(byteRate, 28);
+    header.writeUInt16LE(blockAlign, 32);
+    header.writeUInt16LE(bitsPerSample, 34);
+    header.write('data', 36);
+    header.writeUInt32LE(dataSize, 40);
+    return Buffer.concat([header, pcmOut]);
+  }
+
+  async synthesizeHumanSpeechWav(
+    rawText: string,
+    lang = 'en',
+    targetRate: 8000 | 24000 = 8000,
+  ): Promise<Buffer> {
+    const cleanText = String(rawText || '')
+      .replace(/[*#_`]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 600);
+    if (!cleanText) {
+      throw new BadRequestException('Text is required for speech synthesis.');
+    }
+
+    const cleanLang = String(lang || 'en').trim().toLowerCase();
+    const cacheKey = crypto
+      .createHash('sha256')
+      .update(`${cleanLang}|${targetRate}|${cleanText}`)
+      .digest('hex');
+
+    const cached = this.ttsAudioCache.get(cacheKey);
+    if (cached) return cached;
+
+    const geminiCfg = await this.settings.getDecryptedProviderConfig('GEMINI_AI');
+    const apiKey = geminiCfg?.enabled !== false ? geminiCfg?.apiKey : null;
+    if (!apiKey) {
+      throw new BadRequestException('Google Gemini AI key is not configured for human voice synthesis.');
+    }
+
+    const styleDirection =
+      cleanLang === 'ha' || cleanLang === 'hausa'
+        ? 'Speak like a warm, caring, real native Hausa human counselor from Kano/Katsina Nigeria, with authentic natural Hausa rising and falling tones (karin sauti), clear hooked consonants (ɓ, ɗ, ƙ), natural breathing pauses, and zero robotic stiffness'
+        : cleanLang === 'yo' || cleanLang === 'yoruba'
+          ? 'Speak like a warm, respectful native Yorùbá human counselor from Nigeria, with authentic Yorùbá high, mid, and low tonal contours and natural conversational cadence'
+          : cleanLang === 'ig' || cleanLang === 'igbo'
+            ? 'Speak like a warm, respectful native Igbo human counselor from Nigeria, with authentic Igbo tones, clear vowel articulation, and natural human cadence'
+            : cleanLang === 'ff' || cleanLang === 'fulani' || cleanLang === 'fulfulde'
+              ? 'Speak like a warm, calm native Nigerian Fulfulde (Fulani) human counselor from Katsina/Adamawa, with authentic Fulfulde pronunciation (ɓ, ɗ, ƴ, ŋ) and respectful conversational rhythm'
+              : cleanLang === 'pcm' || cleanLang === 'pidgin'
+                ? 'Speak like a warm, friendly, empathetic Nigerian human counselor speaking natural everyday Nigerian Pidgin clearly and respectfully'
+                : 'Speak like a warm, empathetic, clear Nigerian English human helpline counselor with natural conversational pacing';
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 45000);
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                {
+                  text: `${styleDirection}. Read ONLY the exact message below aloud naturally:\n\n${cleanText}`,
+                },
+              ],
+            },
+          ],
+          generationConfig: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: 'Kore' },
+              },
+            },
+          },
+        }),
+        signal: controller.signal,
+      });
+
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        throw new BadRequestException(`Human voice TTS failed (HTTP ${res.status}): ${errBody.slice(0, 160)}`);
+      }
+      const data = (await res.json()) as {
+        candidates?: Array<{
+          content?: { parts?: Array<{ inlineData?: { data?: string; mimeType?: string } }> };
+        }>;
+      };
+      const b64 = data?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+      if (!b64) {
+        throw new BadRequestException('Human voice TTS returned empty audio.');
+      }
+      const pcm24k = Buffer.from(b64, 'base64');
+      const wav = this.pcm24kToWavBuffer(pcm24k, targetRate);
+
+      // Keep bounded in-memory cache (up to 40 clips)
+      if (this.ttsAudioCache.size >= 40) {
+        const firstKey = this.ttsAudioCache.keys().next().value;
+        if (firstKey) this.ttsAudioCache.delete(firstKey);
+      }
+      this.ttsAudioCache.set(cacheKey, wav);
+      return wav;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }
