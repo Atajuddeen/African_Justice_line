@@ -1923,6 +1923,8 @@ export default function DashboardPage() {
                         <option value="ha">Hausa</option>
                         <option value="yo">Yoruba</option>
                         <option value="ig">Igbo</option>
+                        <option value="ff">Fulfulde (Fulani)</option>
+                        <option value="pcm">Nigerian Pidgin</option>
                         <option value="fr">French</option>
                       </select>
                     </div>

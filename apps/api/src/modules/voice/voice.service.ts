@@ -24,12 +24,49 @@ import { detectNigerianCarrier, normalizeAfricanPhone } from '../../common/phone
 
 const MAX_CONCURRENT_CALLS = 1500;
 
-const DIGIT_LANGUAGE_MAP: Record<string, { code: string; name: string; twilioLang: string }> = {
-  '1': { code: 'en', name: 'English', twilioLang: 'en-NG' },
-  '2': { code: 'ha', name: 'Hausa', twilioLang: 'en-NG' },
-  '3': { code: 'yo', name: 'Yoruba', twilioLang: 'en-NG' },
-  '4': { code: 'ig', name: 'Igbo', twilioLang: 'en-NG' },
-  '5': { code: 'fr', name: 'French', twilioLang: 'fr-FR' },
+const DIGIT_LANGUAGE_MAP: Record<string, { code: string; name: string; twilioLang: string; intakePrompt: string }> = {
+  '1': {
+    code: 'en',
+    name: 'English',
+    twilioLang: 'en-NG',
+    intakePrompt:
+      'English selected. Child protection is our first priority — if a child is in immediate danger, dial 1 1 2. Before we proceed, please state your name or nickname, your state or town such as Katsina, and your complaint. Press star anytime to change language.',
+  },
+  '2': {
+    code: 'ha',
+    name: 'Hausa',
+    twilioLang: 'en-NG',
+    intakePrompt:
+      "An zaɓi harshen Hausa. Kare hakkin yara shi ne babban fifikonmu — idan yaro yana cikin hatsari yanzu, kira 1 1 2. Kafin mu ci gaba, don Allah faɗi sunanka ko laƙabinka, jiharka ko garinka kamar Katsina, da kuma ƙorafinka. Danna tauraro a kowane lokaci don canja harshe.",
+  },
+  '3': {
+    code: 'yo',
+    name: 'Yoruba',
+    twilioLang: 'en-NG',
+    intakePrompt:
+      'A ti yan èdè Yorùbá. Ààbò àwọn ọmọdé ni àkọ́kọ́ wa — bí ọmọ bá wà nínú ewu lẹ́sẹ̀kẹsẹ̀, pe 1 1 2. Kí a tó tẹ̀síwájú, jọ̀wọ́ sọ orúkọ rẹ, ìpínlẹ̀ tàbí ìlú rẹ, àti ẹ̀sùn tàbí ìṣòro rẹ. Tẹ ìràwọ̀ nígbàkígbà láti yí èdè padà.',
+  },
+  '4': {
+    code: 'ig',
+    name: 'Igbo',
+    twilioLang: 'en-NG',
+    intakePrompt:
+      'A họpụtala asụsụ Igbo. Nchekwa ụmụaka bụ ihe mbụ anyị na-ebute ụzọ — ọ bụrụ na nwatakịrị nọ n’ihe egwu ugbu a, kpọọ 1 1 2. Tupu anyị agaa n’ihu, biko kwuo aha gị, steeti ma ọ bụ obodo gị, na mkpesa gị. Pịa kpakpando mgbe ọ bụla iji gbanwee asụsụ.',
+  },
+  '5': {
+    code: 'ff',
+    name: 'Fulfulde (Fulani)',
+    twilioLang: 'en-NG',
+    intakePrompt:
+      'Fulfulde suɓaama. Reenugol sukaaɓe woni arandeejum amin — so ɓiɗɗo woni e kulol jooni, noddu 1 1 2. Hadde en jokkude, tiiɗno haal innde maa, diiwal maa walla wuro maa bana Katsina, e haala maa. Ɓiɗɗu koode kala wakkati ngam waylude ɗemngal.',
+  },
+  '6': {
+    code: 'pcm',
+    name: 'Nigerian Pidgin',
+    twilioLang: 'en-NG',
+    intakePrompt:
+      'You don choose Pidgin. Child protection na our number one priority — if any pikin dey inside danger right now, dial 1 1 2. Before we continue, abeg tell us your name, your state or town like Katsina, and wetin happen. Press star anytime if you wan change language.',
+  },
 };
 
 const CHILD_SAFETY_KEYWORDS = [
@@ -1156,6 +1193,66 @@ export class VoiceService {
     const digit = String(body.digits || '').trim();
     const prevCtx = (session.contextSnapshot as Record<string, any>) || {};
     const awaitingTier = Boolean(prevCtx.awaitingLawyerTierChoice);
+    const intakeCompleted = Boolean(prevCtx.intakeCompleted);
+
+    // 1. Allow caller to CHANGE LANGUAGE at any time (* key or spoken phrase)
+    const wantsLanguageChange =
+      digit === '*' ||
+      /\b(change language|switch language|canja harshe|yi ede pada|gbanwee asusu|gbanwee asụsụ|waylu demngal)\b/i.test(
+        speech,
+      );
+    if (wantsLanguageChange) {
+      await this.prisma.callSession.update({
+        where: { id: session.id },
+        data: { contextSnapshot: { ...prevCtx, awaitingLanguageChoice: true } },
+      });
+      return {
+        provider: providerKey,
+        internalSessionId: session.internalSessionId,
+        action: 'LANGUAGE_MENU',
+        say: 'Select your language: Press 1 for English. Danna 2 don Hausa. Tẹ 3 fun Yorùbá. Pịa 4 maka Igbo. Ɓiɗɗu 5 ngam Fulfulde. Press 6 for Nigerian Pidgin.',
+      };
+    }
+
+    // 2. Language selection via keypad (1-6) when NOT answering the Free/Private lawyer tier prompt
+    if (!awaitingTier && DIGIT_LANGUAGE_MAP[digit] && (!speech || prevCtx.awaitingLanguageChoice)) {
+      const chosen = DIGIT_LANGUAGE_MAP[digit];
+      await this.prisma.callSession.update({
+        where: { id: session.id },
+        data: {
+          preferredLanguage: chosen.code,
+          contextSnapshot: {
+            ...prevCtx,
+            awaitingLanguageChoice: false,
+            languageSelected: chosen.code,
+            awaitingCallerIntake: !intakeCompleted,
+          },
+        },
+      });
+      return {
+        provider: providerKey,
+        internalSessionId: session.internalSessionId,
+        action: 'COLLECT_CALLER_INTAKE',
+        selectedLanguage: chosen.code,
+        say: chosen.intakePrompt,
+      };
+    }
+
+    // 3. Record caller details (name/location/complaint) on first substantive utterance so every case has structured intake
+    if (speech && !intakeCompleted) {
+      await this.prisma.callSession.update({
+        where: { id: session.id },
+        data: {
+          contextSnapshot: {
+            ...prevCtx,
+            intakeCompleted: true,
+            awaitingCallerIntake: false,
+            callerIntakeStatement: speech.slice(0, 500),
+          },
+        },
+      });
+    }
+
     const tierChoiceFromInput = this.extractLawyerTierPreference(speech, digit, awaitingTier);
 
     const speechWantsLawyer =
@@ -1214,6 +1311,9 @@ export class VoiceService {
       const orgMsg = matched?.matchedHumanRightsOrgs?.[0]
         ? ` Local partner organisation: ${matched.matchedHumanRightsOrgs[0].name}.`
         : '';
+      const conferenceRoom = matched?.caseReference
+        ? `JL-CONF-${matched.caseReference.replace(/[^A-Z0-9-]/gi, '')}`
+        : `JL-CONF-${session.internalSessionId}`;
       return {
         provider: providerKey,
         internalSessionId: session.internalSessionId,
@@ -1221,10 +1321,12 @@ export class VoiceService {
         caseReference: matched?.caseReference,
         referralId: matched?.referralId,
         selectedTier: matched?.selectedTier,
+        conferenceRoom,
         action: matched?.bridgePhone ? 'BRIDGE_CALL' : 'SAY',
         transfer: matched?.bridgePhone
           ? {
-              type: 'phone',
+              type: 'conference',
+              conferenceRoom,
               phoneNumber: matched.bridgePhone,
               sequentialFailoverNumbers: matched.sameCategoryFailoverPhones,
             }
@@ -1238,7 +1340,7 @@ export class VoiceService {
         matchedLawyer: matched?.matchedLawyer,
         matchedHumanRightsOrgs: matched?.matchedHumanRightsOrgs,
         say: matched?.bridgePhone
-          ? `${lawyerMsg}${orgMsg} Your case reference is ${matched?.caseReference}. Connecting you directly on a live call now. Please stay on the line.`
+          ? `${lawyerMsg}${orgMsg} Your case reference is ${matched?.caseReference}. Connecting you and your verified lawyer together into a live JusticeLine conference call now. Please stay on the line.`
           : `${lawyerMsg}${orgMsg} Your case reference is ${matched?.caseReference}. ${matched?.crossCategoryPrompt || ''}`.trim(),
       };
     }
@@ -1309,8 +1411,8 @@ export class VoiceService {
       resumedFromFailover,
       previousProvider,
       say: resumedFromFailover
-        ? `Welcome back to JusticeLine Africa. We have resumed your conversation from where it paused in ${session.preferredLanguage}. Please continue speaking, or press 8 for a case, 9 for Child Protection, or 0 for a human officer.`
-        : 'Welcome to JusticeLine Africa. Not an emergency service; dial 112 in immediate danger. Press 1 English, 2 Hausa, 3 Yoruba, 4 Igbo, 8 Open Phone Case, 9 Child Protection, or 0 Human Officer, or speak your question now.',
+        ? `Welcome back to JusticeLine Africa Child Protection and Legal Helpline. We resumed your conversation in ${session.preferredLanguage}. Please share your name, location, and complaint, or press star to change language.`
+        : 'Welcome to JusticeLine Africa — Child Protection First and Legal Assistance for All. If a child or anyone is in immediate physical danger, hang up and dial 1 1 2. Select your language before we collect your name, location, and complaint: Press 1 English. Danna 2 don Hausa. Te 3 fun Yoruba. Pia 4 maka Igbo. Biddu 5 ngam Fulfulde. Press 6 Pidgin. Press 9 for urgent Child Protection.',
     };
   }
 
@@ -1365,13 +1467,22 @@ export class VoiceService {
         : res.say;
 
     const ncco: Array<Record<string, unknown>> = [
-      { action: 'talk', text: spokenText, bargeIn: true },
+      { action: 'talk', text: spokenText, bargeIn: true, premium: true, language: 'en-GB' },
     ];
 
     if ((res as any).action === 'BRIDGE_CALL' && (res as any).transferTo) {
+      const confRoom = (res as any).conferenceRoom || `JL-CONF-${Date.now()}`;
+      // Dial the matched verified lawyer into the SAME live Vonage conference room so caller & lawyer speak together!
+      void this.inviteLawyerIntoVonageConference(
+        confRoom,
+        String((res as any).transferTo),
+        `JusticeLine Africa live conference referral. Case ${(res as any).caseReference || ''}. Caller ${(res as any).callerIdCode || ''}. Connecting you to the complainer now.`,
+      );
       ncco.push({
-        action: 'connect',
-        endpoint: [{ type: 'phone', number: String((res as any).transferTo).replace(/^\+/, '') }],
+        action: 'conversation',
+        name: confRoom,
+        startOnEnter: true,
+        endOnExit: false,
       });
       return ncco;
     }
@@ -1389,6 +1500,58 @@ export class VoiceService {
       },
     });
     return ncco;
+  }
+
+  /**
+   * Dials the matched available verified lawyer into the live Vonage conference room
+   * so the complainer and lawyer are connected live on a conference call together.
+   */
+  private async inviteLawyerIntoVonageConference(
+    conferenceRoom: string,
+    lawyerPhone: string,
+    briefAnnouncement: string,
+  ) {
+    try {
+      const vg = await this.settings.getDecryptedProviderConfig('VONAGE_VOICE');
+      if (!vg?.applicationId || !vg?.privateKey) return;
+
+      const now = Math.floor(Date.now() / 1000);
+      const b64u = (s: string) => Buffer.from(s).toString('base64url');
+      const header = b64u(JSON.stringify({ typ: 'JWT', alg: 'RS256' }));
+      const payload = b64u(
+        JSON.stringify({
+          application_id: String(vg.applicationId).trim(),
+          iat: now,
+          exp: now + 900,
+          jti: crypto.randomUUID(),
+        }),
+      );
+      const pem = String(vg.privateKey).replace(/\\n/g, '\n').trim();
+      const signature = crypto
+        .sign('RSA-SHA256', Buffer.from(`${header}.${payload}`), pem)
+        .toString('base64url');
+      const jwt = `${header}.${payload}.${signature}`;
+      const toDigits = normalizeAfricanPhone(lawyerPhone).replace(/^\+/, '');
+      const fromDigits = (vg.phoneNumber ? normalizeAfricanPhone(String(vg.phoneNumber)) : '12345678901').replace(/^\+/, '');
+
+      await fetch('https://api.nexmo.com/v1/calls', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${jwt}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          to: [{ type: 'phone', number: toDigits }],
+          from: { type: 'phone', number: fromDigits },
+          ncco: [
+            { action: 'talk', text: briefAnnouncement, premium: true, language: 'en-GB' },
+            { action: 'conversation', name: conferenceRoom, startOnEnter: true, endOnExit: false },
+          ],
+        }),
+      });
+    } catch {
+      // Non-fatal: caller remains safely in conference room while referral is logged in DB
+    }
   }
 
   /**

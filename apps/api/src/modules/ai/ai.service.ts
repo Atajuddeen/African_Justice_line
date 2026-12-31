@@ -287,19 +287,36 @@ export class AiOrchestrationService {
 
     const lower = text.toLowerCase();
     const hausaSignals = [
-      'sannu', 'yaya', 'ina', 'dan sanda', 'yaro', 'yara', 'fyade', 'kotu', 'lauya',
+      'sannu', 'yaya', 'ina', 'dan sanda', 'ɗan sanda', 'yaro', 'yara', 'fyade', 'fyaɗe', 'kotu', 'lauya',
       'hakki', 'hakkina', 'taimako', 'mota', 'zalunci', 'kama ni', 'bashi', 'gida',
-      'katsina', 'magana', 'shari', 'doka', 'dokar', 'aure', 'mace', 'iyali',
+      'katsina', 'magana', 'shari', 'doka', 'dokar', 'aure', 'mace', 'iyali', 'hausa', 'canja harshe',
     ];
     if (hausaSignals.some((w) => lower.includes(w))) return 'ha';
 
-    const yorubaSignals = ['bawo', 'olopa', 'omo', 'ifinipabanilopo', 'ile ejo', 'agbejoro', 'iranlowo'];
+    const fulaniSignals = [
+      'jam waali', 'no mbadda', 'fulfulde', 'fulani', 'pullo', 'ɓiɗɗo', 'biddo', 'ballal',
+      'laawol', 'mi yiɗi', 'mi yidi', 'sariya', 'hakke', 'suudu', 'sukaaɓe', 'sukaabe',
+    ];
+    if (fulaniSignals.some((w) => lower.includes(w))) return 'ff';
+
+    const yorubaSignals = [
+      'bawo', 'báwo', 'olopa', 'ọlọpa', 'omo', 'ọmọ', 'ifinipabanilopo', 'ile ejo',
+      'agbejoro', 'iranlowo', 'yoruba', 'yorùbá', 'ẹ jọwọ', 'e jowo', 'eto mi',
+    ];
     if (yorubaSignals.some((w) => lower.includes(w))) return 'yo';
 
-    const igboSignals = ['ndewo', 'ndị uwe ojii', 'nwa', 'ikpe', 'onye ọka iwu', 'enyemaka'];
+    const igboSignals = [
+      'ndewo', 'ndị uwe ojii', 'ndi uwe ojii', 'nwa', 'ikpe', 'onye ọka iwu',
+      'enyemaka', 'igbo', 'biko', 'ikike m', 'ụmụaka', 'umuaka',
+    ];
     if (igboSignals.some((w) => lower.includes(w))) return 'ig';
 
-    const frenchSignals = ['bonjour', 'police', 'avocat', 'enfant', 'droits', 'aide', 'tribunal'];
+    const pidginSignals = [
+      'abeg', 'wetin', 'pikin', 'wahala', 'na my right', 'police dey', 'dem arrest', 'pidgin', 'how far',
+    ];
+    if (pidginSignals.some((w) => lower.includes(w))) return 'pcm';
+
+    const frenchSignals = ['bonjour', 'avocat', 'enfant', 'droits', 'aide', 'tribunal', 'français'];
     if (frenchSignals.some((w) => lower.includes(w))) return 'fr';
 
     return req || 'en';
@@ -320,9 +337,9 @@ export class AiOrchestrationService {
       return { ordered: candidates, strategy: 'SINGLE_ACTIVE_PROVIDER' };
     }
 
-    const isNonEnglishAfrican = ['ha', 'hausa', 'yo', 'yoruba', 'ig', 'igbo', 'pcm', 'fr', 'tw', 'ee'].includes(
-      detectedLang.toLowerCase(),
-    );
+    const isNonEnglishAfrican = [
+      'ha', 'hausa', 'ff', 'fulani', 'fulfulde', 'yo', 'yoruba', 'ig', 'igbo', 'pcm', 'pidgin', 'fr', 'tw', 'ee',
+    ].includes(detectedLang.toLowerCase());
 
     if (isNonEnglishAfrican) {
       // Strictly prioritize Google Gemini FIRST for Hausa, Yoruba, Igbo, Pidgin & French
@@ -507,13 +524,17 @@ export class AiOrchestrationService {
     const langInstruction =
       detectedLang === 'ha' || detectedLang === 'hausa'
         ? 'IMPORTANT HAUSA LANGUAGE RULE: The user is communicating in HAUSA. Write in pure, natural, idiomatic Standard Hausa (Kano/Katsina dialect) — NEVER literal word-for-word English translation. Use proper Hausa orthography with hooked letters (ɓ, ɗ, ƙ, ƴ/\'y), natural short sentences, and clear punctuation (commas, full stops, question marks) so Hausa text-to-speech pronounces rising and falling tones (karin sauti) accurately and respectfully. Keep official Nigerian Act names, section numbers, and NGN penalty amounts exact.'
-        : detectedLang === 'yo'
-          ? 'IMPORTANT YORUBA LANGUAGE RULE: Respond in pure, natural, idiomatic Yoruba with proper tonal diacritics (à, á, è, é, ẹ, ọ, ṣ) so Yoruba rising/falling tones are pronounced clearly, while keeping official Act titles and section numbers exact.'
-          : detectedLang === 'ig'
-            ? 'IMPORTANT IGBO LANGUAGE RULE: Respond in pure, natural, idiomatic Igbo with proper orthography (ị, ọ, ụ, ṅ) so pronunciation is clear, while keeping official Act titles and section numbers exact.'
-            : detectedLang === 'fr'
-              ? 'IMPORTANT: Respond clearly, naturally, and respectfully in French while keeping official Act titles and section numbers accurate.'
-              : '';
+        : detectedLang === 'ff' || detectedLang === 'fulani' || detectedLang === 'fulfulde'
+          ? 'IMPORTANT FULFULDE (FULANI) LANGUAGE RULE: Respond in clear, natural, respectful Nigerian Fulfulde (Adamawa/Katsina/Sokoto Fulfulde) using proper Fulfulde orthography (ɓ, ɗ, ƴ, ŋ) and short clear sentences so Fulfulde speakers understand completely, while keeping official Nigerian Act titles and section numbers exact.'
+          : detectedLang === 'yo' || detectedLang === 'yoruba'
+            ? 'IMPORTANT YORUBA LANGUAGE RULE: Respond in pure, natural, idiomatic Yoruba with proper tonal diacritics (à, á, è, é, ẹ, ọ, ṣ) so Yoruba rising/falling tones are pronounced clearly, while keeping official Act titles and section numbers exact.'
+            : detectedLang === 'ig' || detectedLang === 'igbo'
+              ? 'IMPORTANT IGBO LANGUAGE RULE: Respond in pure, natural, idiomatic Igbo with proper orthography (ị, ọ, ụ, ṅ) so pronunciation is clear, while keeping official Act titles and section numbers exact.'
+              : detectedLang === 'pcm' || detectedLang === 'pidgin'
+                ? 'IMPORTANT NIGERIAN PIDGIN RULE: Respond in clear, respectful everyday Nigerian Pidgin so ordinary citizens understand easily, while keeping official Nigerian Act names, section numbers, and NGN penalty amounts exact.'
+                : detectedLang === 'fr'
+                  ? 'IMPORTANT: Respond clearly, naturally, and respectfully in French while keeping official Act titles and section numbers accurate.'
+                  : '';
 
     const systemPrompt = [
       'You are the JusticeLine Africa legal information assistant. You are NOT a licensed lawyer and cannot represent users.',
