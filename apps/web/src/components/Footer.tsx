@@ -16,6 +16,12 @@ export function Footer() {
             AI-Powered Access to Justice, Child Protection and Legal Assistance Across Africa.
             Open-source (Apache-2.0), privacy-first, and accessible by phone, USSD, or web.
           </p>
+          <p className="mt-2.5 text-xs font-bold text-emerald-400">
+            Live Nigeria Helpline:{' '}
+            <a href="tel:+2342013501097" className="underline hover:text-emerald-300">
+              +234 201 350 1097
+            </a>
+          </p>
           <p className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-[11px] leading-relaxed text-amber-200">
             Legal &amp; Emergency Notice: JusticeLine AI is not a licensed lawyer and not an
             emergency dispatch service. In immediate danger, call 112 or local emergency services.

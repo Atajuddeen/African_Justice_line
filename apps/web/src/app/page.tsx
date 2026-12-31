@@ -152,12 +152,20 @@ export default function HomePage() {
                 </p>
               </div>
             </div>
-            <Link
-              href="/learn"
-              className="inline-flex items-center gap-1.5 rounded-xl bg-brand-700 px-4 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-brand-800"
-            >
-              <Smartphone className="h-4 w-4" /> Try USSD &amp; Audio Guides
-            </Link>
+            <div className="flex flex-wrap items-center gap-2">
+              <a
+                href="tel:+2342013501097"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-emerald-800"
+              >
+                <PhoneCall className="h-4 w-4" /> Call Live Helpline: +234 201 350 1097
+              </a>
+              <Link
+                href="/learn"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-brand-700 px-4 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-brand-800"
+              >
+                <Smartphone className="h-4 w-4" /> Try USSD &amp; Audio Guides
+              </Link>
+            </div>
           </div>
 
           {helplines?.regionalNumbers && (
@@ -168,7 +176,16 @@ export default function HomePage() {
                   className="rounded-xl border border-emerald-200 bg-white p-4 text-xs shadow-sm"
                 >
                   <div className="font-bold text-slate-900">{item.region}</div>
-                  <div className="mt-1 text-sm font-extrabold text-brand-700">{item.number}</div>
+                  {String(item.number || '').startsWith('+') ? (
+                    <a
+                      href={`tel:${String(item.number).replace(/\s+/g, '')}`}
+                      className="mt-1 inline-block text-sm font-extrabold text-brand-700 hover:underline"
+                    >
+                      {item.number}
+                    </a>
+                  ) : (
+                    <div className="mt-1 text-sm font-extrabold text-brand-700">{item.number}</div>
+                  )}
                   <div className="mt-1 text-[11px] text-slate-500">{item.provider}</div>
                 </div>
               ))}

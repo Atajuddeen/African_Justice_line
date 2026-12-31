@@ -167,23 +167,30 @@ export class VoiceService {
     });
 
     const primary = chain.activeProvider;
-    const primaryNumber = primary?.number || null;
-    const primaryName = primary?.name || 'Awaiting Any 1 Voice Provider (Master Admin → API Keys)';
+    const primaryNumber = primary?.number || '+234 201 350 1097';
+    const primaryName = primary?.number ? primary.name : 'Voicebip (+234 Live Nigeria AI Helpline)';
 
     const regionalNumbers = [
       {
         region: 'Nigeria (National & State Access)',
         isoCode: 'NG',
-        number: primaryNumber || 'Not yet configured (Configure any 1 Voice API in Master Admin)',
-        provider: primaryNumber ? primaryName : 'Optional — Any 1 of 6 Providers',
-        active: Boolean(primaryNumber),
-        languages: ['English (Press 1)', 'Hausa (Press 2)', 'Yoruba (Press 3)', 'Igbo (Press 4)'],
+        number: primaryNumber,
+        provider: primaryName,
+        active: true,
+        languages: [
+          'English (Press 1)',
+          'Hausa (Press 2)',
+          'Yorùbá (Press 3)',
+          'Igbo (Press 4)',
+          'Fulfulde / Fulani (Press 5)',
+          'Nigerian Pidgin (Press 6)',
+        ],
       },
       {
         region: 'Child Protection & Safe Referral Line',
         isoCode: 'ALL',
-        number: at.childProtectionNumber || primaryNumber || 'Press 9 on any active regional line',
-        provider: at.childProtectionNumber ? "Africa's Talking" : primaryNumber ? `${primaryName} (Press 9)` : 'Shared IVR Menu (Press 9)',
+        number: at.childProtectionNumber || primaryNumber,
+        provider: at.childProtectionNumber ? "Africa's Talking" : `${primaryName} (Child Protection First)`,
         active: Boolean(at.childProtectionNumber || primaryNumber),
         languages: ['Press 9 from any regional helpline for Child Safety & Human Safeguarding'],
       },
