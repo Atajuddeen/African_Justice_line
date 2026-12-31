@@ -19,6 +19,8 @@ export interface StructuredLegalResponse {
     | 'UNCONFIGURED_PROVIDER'
     | 'PROVIDER_ERROR';
   providerUsed: string | null;
+  routingStrategy?: string;
+  detectedLanguage?: string;
   failoverAttempts: Array<{ provider: string; status: string }>;
   privacyProtection: {
     outboundPiiRedactedCount: number;
@@ -273,28 +275,110 @@ export class AiOrchestrationService {
     }
   }
 
+  private roundRobinCursor = 0;
+
   /**
-   * Executes an AI completion with automatic priority failover across all configured providers.
+   * Detects Hausa, Yoruba, Igbo, Pidgin, or French from explicit language setting OR message text
+   * so non-English speakers are automatically routed to the strongest African-language AI models.
+   */
+  private detectLanguage(requestedLang?: string, text = ''): string {
+    const req = (requestedLang || '').trim().toLowerCase();
+    if (req && req !== 'en' && req !== 'english') return req;
+
+    const lower = text.toLowerCase();
+    const hausaSignals = [
+      'sannu', 'yaya', 'ina', 'dan sanda', 'yaro', 'yara', 'fyade', 'kotu', 'lauya',
+      'hakki', 'hakkina', 'taimako', 'mota', 'zalunci', 'kama ni', 'bashi', 'gida',
+      'katsina', 'magana', 'shari', 'doka', 'dokar', 'aure', 'mace', 'iyali',
+    ];
+    if (hausaSignals.some((w) => lower.includes(w))) return 'ha';
+
+    const yorubaSignals = ['bawo', 'olopa', 'omo', 'ifinipabanilopo', 'ile ejo', 'agbejoro', 'iranlowo'];
+    if (yorubaSignals.some((w) => lower.includes(w))) return 'yo';
+
+    const igboSignals = ['ndewo', 'ndị uwe ojii', 'nwa', 'ikpe', 'onye ọka iwu', 'enyemaka'];
+    if (igboSignals.some((w) => lower.includes(w))) return 'ig';
+
+    const frenchSignals = ['bonjour', 'police', 'avocat', 'enfant', 'droits', 'aide', 'tribunal'];
+    if (frenchSignals.some((w) => lower.includes(w))) return 'fr';
+
+    return req || 'en';
+  }
+
+  /**
+   * Smart Multi-AI Router:
+   * - For Hausa / African / non-English languages: prioritizes Gemini & NVIDIA Nemotron 3.5 Super VL
+   *   (best multilingual + deep reasoning), shuffling fairly between them with full failover to all others.
+   * - For English / general requests: shuffles/rotates across ALL live configured providers so the platform
+   *   never relies on only one AI, avoids single-provider rate limits, and still fails over automatically.
+   */
+  private selectSmartOrderedProviders(
+    candidates: AiProviderCandidate[],
+    detectedLang: string,
+  ): { ordered: AiProviderCandidate[]; strategy: string } {
+    if (candidates.length <= 1) {
+      return { ordered: candidates, strategy: 'SINGLE_ACTIVE_PROVIDER' };
+    }
+
+    const isNonEnglishAfrican = ['ha', 'hausa', 'yo', 'yoruba', 'ig', 'igbo', 'pcm', 'fr', 'tw', 'ee'].includes(
+      detectedLang.toLowerCase(),
+    );
+
+    if (isNonEnglishAfrican) {
+      // Tier 1 for Hausa & African languages: Google Gemini + NVIDIA Nemotron 3.5 Super VL (shuffled)
+      const specialistKeys = new Set(['GEMINI_AI', 'NVIDIA_NIM']);
+      const specialists = candidates.filter((c) => specialistKeys.has(c.key));
+      const others = candidates.filter((c) => !specialistKeys.has(c.key));
+      if (specialists.length > 1) {
+        const shift = this.roundRobinCursor++ % specialists.length;
+        const rotatedSpecialists = [...specialists.slice(shift), ...specialists.slice(0, shift)];
+        return {
+          ordered: [...rotatedSpecialists, ...others],
+          strategy: `MULTILINGUAL_SPECIALIST_SHUFFLE (${detectedLang.toUpperCase()})`,
+        };
+      }
+      return {
+        ordered: [...specialists, ...others],
+        strategy: `MULTILINGUAL_SPECIALIST_ROUTING (${detectedLang.toUpperCase()})`,
+      };
+    }
+
+    // Balanced Smart Shuffle across ALL live configured providers (rotates lead provider + full failover)
+    const offset = (this.roundRobinCursor++ + Math.floor(Math.random() * candidates.length)) % candidates.length;
+    const rotated = [...candidates.slice(offset), ...candidates.slice(0, offset)];
+    return {
+      ordered: rotated,
+      strategy: 'BALANCED_SHUFFLE_FAILOVER',
+    };
+  }
+
+  /**
+   * Executes an AI completion with smart language routing, balanced shuffling, and automatic failover.
    */
   private async executeWithAiFailover(
     systemPrompt: string,
     userPrompt: string,
     history: Array<{ role: 'user' | 'assistant'; content: string }> = [],
+    detectedLang = 'en',
   ): Promise<{
     providerStatus: StructuredLegalResponse['providerStatus'];
     providerUsed: string | null;
+    routingStrategy: string;
     content: string | null;
     attempts: Array<{ provider: string; status: string }>;
   }> {
-    const candidates = await this.resolveOrderedAiProviders();
-    if (candidates.length === 0) {
+    const rawCandidates = await this.resolveOrderedAiProviders();
+    if (rawCandidates.length === 0) {
       return {
         providerStatus: 'UNCONFIGURED_PROVIDER',
         providerUsed: null,
+        routingStrategy: 'UNCONFIGURED',
         content: null,
         attempts: [],
       };
     }
+
+    const { ordered: candidates, strategy } = this.selectSmartOrderedProviders(rawCandidates, detectedLang);
 
     const attempts: Array<{ provider: string; status: string }> = [];
     for (const cand of candidates) {
@@ -304,6 +388,7 @@ export class AiOrchestrationService {
         return {
           providerStatus: cand.liveLabel,
           providerUsed: cand.key,
+          routingStrategy: strategy,
           content,
           attempts,
         };
@@ -318,6 +403,7 @@ export class AiOrchestrationService {
     return {
       providerStatus: 'PROVIDER_ERROR',
       providerUsed: null,
+      routingStrategy: strategy,
       content: null,
       attempts,
     };
@@ -423,13 +509,28 @@ export class AiOrchestrationService {
       (s) => s.status === LegalSourceStatus.PUBLISHED_VERIFIED,
     );
 
+    const detectedLang = this.detectLanguage(dto.preferredLanguage, dto.prompt);
+    const langInstruction =
+      detectedLang === 'ha' || detectedLang === 'hausa'
+        ? 'IMPORTANT: The user is communicating in HAUSA. Respond clearly, respectfully, and naturally in simple everyday Hausa so someone who does not read English understands completely, while keeping official Nigerian Act titles, section numbers, and NGN penalty amounts accurate.'
+        : detectedLang === 'yo'
+          ? 'IMPORTANT: Respond clearly and respectfully in everyday Yoruba while keeping official Act titles and section numbers accurate.'
+          : detectedLang === 'ig'
+            ? 'IMPORTANT: Respond clearly and respectfully in everyday Igbo while keeping official Act titles and section numbers accurate.'
+            : detectedLang === 'fr'
+              ? 'IMPORTANT: Respond clearly and respectfully in French while keeping official Act titles and section numbers accurate.'
+              : '';
+
     const systemPrompt = [
       'You are the JusticeLine Africa legal information assistant. You are NOT a licensed lawyer and cannot represent users.',
       'NEVER invent laws, case citations, judges, courts, or penalty amounts.',
       'NEVER investigate child abuse allegations, determine guilt, confront alleged perpetrators, or make final safeguarding decisions.',
       'Only cite legal provisions present in the provided retrieved sources; if none are verified official law, explicitly disclose that limitation.',
       'Never encourage obstruction or confrontation with public officers. Give calm, lawful, safety-first guidance.',
-    ].join(' ');
+      langInstruction,
+    ]
+      .filter(Boolean)
+      .join(' ');
 
     const sourceContext =
       verifiedSources.length > 0
@@ -440,18 +541,19 @@ export class AiOrchestrationService {
 
     const pii = redactOutboundPii(dto.prompt);
     const citationCheck = computeCitationGroundingScore(verifiedSources);
-    const userPrompt = `Jurisdiction: ${jurisdiction}\nIncident Date: ${applicableDate}\nMode: ${dto.mode || 'CITIZEN_ASSIST'}\nRetrieved Database Records:\n${sourceContext}\n\nUser Question (PII automatically redacted):\n${pii.redactedText}`;
+    const userPrompt = `Jurisdiction: ${jurisdiction}\nDetected Language: ${detectedLang}\nIncident Date: ${applicableDate}\nMode: ${dto.mode || 'CITIZEN_ASSIST'}\nRetrieved Database Records:\n${sourceContext}\n\nUser Question (PII automatically redacted):\n${pii.redactedText}`;
 
     const aiRun = await this.executeWithAiFailover(
       systemPrompt,
       userPrompt,
       dto.conversationHistory || [],
+      detectedLang,
     );
 
     let explanation = aiRun.content || '';
     if (aiRun.providerStatus === 'UNCONFIGURED_PROVIDER') {
       explanation =
-        'No AI provider (Groq, Google Gemini, OpenAI, or Anthropic) is currently configured. Add at least one API key in Master Admin -> API Keys & Integrations. Relevant local database records are listed below without AI fabrication.';
+        'No AI provider (Groq, NVIDIA Nemotron, Google Gemini, OpenAI, or Anthropic) is currently configured. Add at least one API key in Master Admin -> API Keys & Integrations. Relevant local database records are listed below without AI fabrication.';
     } else if (aiRun.providerStatus === 'PROVIDER_ERROR') {
       explanation =
         'All configured AI providers failed or timed out during failover. Local verified-source search results are returned safely without AI fabrication.';
@@ -460,6 +562,8 @@ export class AiOrchestrationService {
     const structured: StructuredLegalResponse = {
       providerStatus: aiRun.providerStatus,
       providerUsed: aiRun.providerUsed,
+      routingStrategy: aiRun.routingStrategy,
+      detectedLanguage: detectedLang,
       failoverAttempts: aiRun.attempts,
       privacyProtection: {
         outboundPiiRedactedCount: pii.redactionCount,
