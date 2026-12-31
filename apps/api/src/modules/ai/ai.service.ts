@@ -21,6 +21,7 @@ export interface StructuredLegalResponse {
   providerUsed: string | null;
   routingStrategy?: string;
   detectedLanguage?: string;
+  emotionalState?: 'CALM' | 'DISTRESSED' | 'CRYING_OR_PANIC' | 'URGENT_TRAUMA';
   failoverAttempts: Array<{ provider: string; status: string }>;
   privacyProtection: {
     outboundPiiRedactedCount: number;
@@ -465,11 +466,48 @@ export class AiOrchestrationService {
   private assessUrgency(text: string): 'LOW' | 'STANDARD' | 'HIGH' | 'EMERGENCY' {
     const lower = text.toLowerCase();
     const hits = URGENCY_KEYWORDS.filter((k) => lower.includes(k));
-    if (hits.some((k) => ['violence', 'assault', 'child abuse', 'trafficking', 'gun', 'detention'].includes(k))) {
+    if (
+      hits.some((k) => ['violence', 'assault', 'child abuse', 'trafficking', 'gun', 'detention'].includes(k)) ||
+      lower.includes('raped') ||
+      lower.includes('fyade') ||
+      lower.includes('fyaɗe') ||
+      lower.includes('torture')
+    ) {
       return 'EMERGENCY';
     }
     if (hits.length > 0) return 'HIGH';
     return 'STANDARD';
+  }
+
+  /**
+   * Detects caller emotional distress (crying, panic, fear, trauma) across English,
+   * Hausa, Yorùbá, Igbo, Fulfulde, Nigerian Pidgin, and French so the AI and human
+   * voice TTS immediately switch to a calm, compassionate, trauma-informed de-escalation tone.
+   */
+  detectEmotionalState(text: string): 'CALM' | 'DISTRESSED' | 'CRYING_OR_PANIC' | 'URGENT_TRAUMA' {
+    const lower = String(text || '').toLowerCase();
+    const traumaSignals = [
+      'raped', 'rape', 'sexual assault', 'molested', 'fyade', 'fyaɗe', 'ifinipabanilopo',
+      'child abuse', 'abused', 'beaten', 'beating', 'torture', 'bleeding', 'threatened to kill',
+      'hurt my child', 'assaulted', 'domestic violence',
+    ];
+    if (traumaSignals.some((w) => lower.includes(w))) return 'URGENT_TRAUMA';
+
+    const cryingSignals = [
+      'crying', 'cry', 'sobbing', 'tears', 'scared', 'afraid', 'terrified', 'shaking', 'panic',
+      'help me', 'please help', 'ina kuka', 'kuka', 'tsoro', 'na ji tsoro', 'taimake ni',
+      'ẹkún', 'ekun', 'ibẹ̀rù', 'iberu', 'akwa', 'egwu', 'wullude', 'kulol',
+      'dey cry', 'fear dey', 'je pleure', "j'ai peur",
+    ];
+    if (cryingSignals.some((w) => lower.includes(w))) return 'CRYING_OR_PANIC';
+
+    const distressSignals = [
+      'worried', 'upset', 'unfair', 'arrested', 'detained', 'extortion', 'bribe',
+      'zalunci', 'matsala', 'wahala', 'nsogbu', 'danger', 'threat',
+    ];
+    if (distressSignals.some((w) => lower.includes(w))) return 'DISTRESSED';
+
+    return 'CALM';
   }
 
   private async retrieveGroundedSources(countryId: string | undefined, queryText: string) {
@@ -538,6 +576,7 @@ export class AiOrchestrationService {
     const jurisdiction = dto.jurisdictionLabel || 'Nigeria (confirm state/local jurisdiction)';
     const applicableDate = dto.incidentDate || new Date().toISOString().slice(0, 10);
     const urgency = this.assessUrgency(dto.prompt);
+    const emotionalState = this.detectEmotionalState(dto.prompt);
     const verifiedSources = await this.retrieveGroundedSources(dto.countryId, dto.prompt);
     const hasVerifiedOfficial = verifiedSources.some(
       (s) => s.status === LegalSourceStatus.PUBLISHED_VERIFIED,
@@ -559,12 +598,20 @@ export class AiOrchestrationService {
                   ? 'IMPORTANT: Respond clearly, naturally, and respectfully in French while keeping official Act titles and section numbers accurate.'
                   : '';
 
+    const emotionInstruction =
+      emotionalState === 'CRYING_OR_PANIC' || emotionalState === 'URGENT_TRAUMA'
+        ? 'CRITICAL TRAUMA-INFORMED EMPATHY & JUSTICE REASSURANCE: The caller appears to be crying, frightened, or experiencing serious trauma. Start IMMEDIATELY with 1-2 gentle, warm, deeply calming sentences in their own language (e.g., "Please take a slow breath — you are safe speaking with us, you are not alone, and we are listening with care"). Calm them down first before legal details. Reassure them clearly and truthfully that under Nigerian law (Child’s Rights Act, VAPP Act 2015, Anti-Torture Act 2017, Police Act 2020, and CFRN 1999), offences committed against them or their child are serious crimes that can be formally reported, investigated by the proper authorities (Police, NAPTIP, NHRC, Child Protection Agency), and prosecuted in court — and that JusticeLine Africa records their complaint with an official Reference Number and connects serious cases to a verified human-rights or child-protection lawyer to help pursue justice lawfully. Never guarantee a court verdict, never blame the victim, and keep sentences warm, steady, and supportive.'
+        : emotionalState === 'DISTRESSED'
+          ? 'EMPATHY INSTRUCTION: Begin with a brief, calm, reassuring acknowledgement of the caller’s stress in their own language, assure them that their rights are protected under Nigerian law and their complaint is being recorded with a Reference Number for follow-up, then give clear, calm legal steps.'
+          : 'TONE INSTRUCTION: Speak with warm, respectful, human-like empathy and clarity.';
+
     const systemPrompt = [
       'You are the JusticeLine Africa legal information assistant. You are NOT a licensed lawyer and cannot represent users.',
       'NEVER invent laws, case citations, judges, courts, or penalty amounts.',
       'NEVER investigate child abuse allegations, determine guilt, confront alleged perpetrators, or make final safeguarding decisions.',
       'Only cite legal provisions present in the provided retrieved sources; if none are verified official law, explicitly disclose that limitation.',
       'Never encourage obstruction or confrontation with public officers. Give calm, lawful, safety-first guidance.',
+      emotionInstruction,
       langInstruction,
     ]
       .filter(Boolean)
@@ -603,6 +650,7 @@ export class AiOrchestrationService {
       providerUsed: aiRun.providerUsed,
       routingStrategy: aiRun.routingStrategy,
       detectedLanguage: detectedLang,
+      emotionalState,
       failoverAttempts: aiRun.attempts,
       privacyProtection: {
         outboundPiiRedactedCount: pii.redactionCount,

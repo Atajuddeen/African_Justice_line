@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Get, Header, Headers, Param, Post, Query, Req, Res } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Header, Headers, Param, Patch, Post, Query, Req, Res } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { PermissionCode } from '@justiceline/contracts';
 import { Public, RequirePermissions } from '../../common/guards/auth.guard';
@@ -194,6 +194,23 @@ export class VoiceController {
   @Get('sessions/:sessionId/record')
   getCallRecord(@Param('sessionId') sessionId: string) {
     return this.voiceService.getCallRecordFile(sessionId);
+  }
+
+  @ApiBearerAuth()
+  @RequirePermissions(PermissionCode.CALL_MANAGE)
+  @Patch('sessions/:sessionId/resolution')
+  updateCallResolution(
+    @Param('sessionId') sessionId: string,
+    @Req() req: { user?: any },
+    @Body()
+    body: {
+      resolutionStatus: 'OPEN' | 'IN_PROGRESS' | 'ESCALATED_TO_LAWYER' | 'RESOLVED' | 'CLOSED';
+      actionTaken?: string;
+      resolutionNotes?: string;
+      callSummary?: string;
+    },
+  ) {
+    return this.voiceService.updateCallResolution(sessionId, req.user, body);
   }
 
   // Human-Like Native Nigerian Voice Audio Endpoints (Gemini 2.5 Flash TTS)

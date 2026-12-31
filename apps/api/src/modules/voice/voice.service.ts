@@ -912,6 +912,7 @@ export class VoiceService {
     assistantText: string;
     aiProviderUsed?: string | null;
     urgency?: string;
+    callerPhone?: string;
   }) {
     const session = await this.prisma.callSession.findUnique({ where: { id: params.sessionId } });
     if (!session) return null;
@@ -1073,13 +1074,28 @@ export class VoiceService {
       documentId = createdDoc.id;
     }
 
+    const detectedEmotion = this.ai.detectEmotionalState(params.callerText || '');
+    const callSummary = `Caller (${params.callerPhone || prevCtx.callerPhoneNumber || callerIdCode}, ${session.preferredLanguage.toUpperCase()}): "${String(params.callerText || '').slice(0, 180)}" -> Guidance: "${String(params.assistantText || '').slice(0, 200)}"`;
+    const actionTaken =
+      prevCtx.actionTaken ||
+      (params.urgency === 'EMERGENCY' || detectedEmotion === 'URGENT_TRAUMA'
+        ? 'URGENT_TRAUMA_SUPPORT_AND_CASE_LOGGED'
+        : 'LEGAL_GUIDANCE_PROVIDED');
+    const resolutionStatus = prevCtx.resolutionStatus || 'IN_PROGRESS';
+
     await this.prisma.callSession.update({
       where: { id: session.id },
       data: {
         contextSnapshot: {
           ...prevCtx,
           callerIdCode,
+          callerPhoneNumber: params.callerPhone || prevCtx.callerPhoneNumber || null,
           caseReference,
+          referenceNumber: caseReference || session.internalSessionId,
+          emotionalState: detectedEmotion,
+          callSummary,
+          actionTaken,
+          resolutionStatus,
           callRecordDocumentId: documentId,
           callRecordStorageKey: storageKey,
           turns: nextTurns,
@@ -1092,6 +1108,9 @@ export class VoiceService {
               assistantMessageId: assistantMsg.id,
               callerIdCode,
               caseReference,
+              emotionalState: detectedEmotion,
+              actionTaken,
+              resolutionStatus,
               documentId,
             },
           },
@@ -1102,6 +1121,10 @@ export class VoiceService {
     return {
       callerIdCode,
       caseReference,
+      emotionalState: detectedEmotion,
+      callSummary,
+      actionTaken,
+      resolutionStatus,
       callerMessageId: callerMsg.id,
       assistantMessageId: assistantMsg.id,
       callRecordDocumentId: documentId,
@@ -1398,6 +1421,7 @@ export class VoiceService {
         assistantText: aiResp.explanation,
         aiProviderUsed: aiResp.providerUsed,
         urgency: aiResp.urgencyAssessment,
+        callerPhone: caller,
       });
       return {
         provider: providerKey,
@@ -2323,11 +2347,121 @@ export class VoiceService {
   }
 
   async listRecentSessions() {
-    return this.prisma.callSession.findMany({
+    const sessions = await this.prisma.callSession.findMany({
       include: { events: { orderBy: { createdAt: 'desc' }, take: 5 } },
       orderBy: { startedAt: 'desc' },
-      take: 25,
+      take: 30,
     });
+    return sessions.map((s) => {
+      const ctx = (s.contextSnapshot && typeof s.contextSnapshot === 'object'
+        ? s.contextSnapshot
+        : {}) as Record<string, any>;
+      return {
+        ...s,
+        summaryRecord: {
+          referenceNumber: ctx.referenceNumber || ctx.caseReference || s.internalSessionId,
+          internalSessionId: s.internalSessionId,
+          callerIdCode: ctx.callerIdCode || null,
+          callerPhoneNumber: ctx.callerPhoneNumber || s.callerPhoneHash || null,
+          preferredLanguage: s.preferredLanguage,
+          emotionalState: ctx.emotionalState || 'CALM',
+          callSummary: ctx.callSummary || (Array.isArray(ctx.turns) && ctx.turns.length > 0 ? String(ctx.turns[0]?.text || '').slice(0, 180) : 'Call logged'),
+          actionTaken: ctx.actionTaken || (s.status === 'COMPLETED' ? 'CALL_COMPLETED' : 'IN_PROGRESS'),
+          resolutionStatus: ctx.resolutionStatus || (s.status === 'COMPLETED' ? 'RESOLVED' : 'OPEN'),
+          assignedLawyer: ctx.assignedLawyer || null,
+          resolutionNotes: ctx.resolutionNotes || null,
+          resolvedAt: ctx.resolvedAt || null,
+          totalTurns: Array.isArray(ctx.turns) ? ctx.turns.length : 0,
+        },
+      };
+    });
+  }
+
+  /**
+   * Updates the official Call Summary, Action Taken, and Resolution Status for reference & audit use.
+   * Mirrors RESOLVED status onto any linked ClientCase so nothing falls through the cracks.
+   */
+  async updateCallResolution(
+    internalSessionId: string,
+    actor: { userId?: string } | undefined,
+    dto: {
+      resolutionStatus: 'OPEN' | 'IN_PROGRESS' | 'ESCALATED_TO_LAWYER' | 'RESOLVED' | 'CLOSED';
+      actionTaken?: string;
+      resolutionNotes?: string;
+      callSummary?: string;
+    },
+  ) {
+    const session = await this.prisma.callSession.findUnique({ where: { internalSessionId } });
+    if (!session) throw new NotFoundException('Call session not found.');
+    const prevCtx = (session.contextSnapshot && typeof session.contextSnapshot === 'object'
+      ? session.contextSnapshot
+      : {}) as Record<string, any>;
+
+    const nextStatus = dto.resolutionStatus || 'RESOLVED';
+    const resolvedAt = nextStatus === 'RESOLVED' || nextStatus === 'CLOSED' ? new Date().toISOString() : prevCtx.resolvedAt || null;
+
+    const updated = await this.prisma.callSession.update({
+      where: { id: session.id },
+      data: {
+        status: nextStatus === 'RESOLVED' || nextStatus === 'CLOSED' ? 'COMPLETED' : session.status,
+        endedAt: nextStatus === 'RESOLVED' || nextStatus === 'CLOSED' ? session.endedAt || new Date() : session.endedAt,
+        contextSnapshot: {
+          ...prevCtx,
+          resolutionStatus: nextStatus,
+          actionTaken: dto.actionTaken || prevCtx.actionTaken || 'RESOLVED_BY_OFFICER',
+          resolutionNotes: dto.resolutionNotes ?? prevCtx.resolutionNotes ?? null,
+          callSummary: dto.callSummary || prevCtx.callSummary || null,
+          resolvedAt,
+          resolvedByUserId: actor?.userId || null,
+        },
+        events: {
+          create: {
+            eventType: 'CALL_RESOLUTION_UPDATED',
+            payload: {
+              resolutionStatus: nextStatus,
+              actionTaken: dto.actionTaken || prevCtx.actionTaken || 'RESOLVED_BY_OFFICER',
+              resolutionNotes: dto.resolutionNotes || null,
+              resolvedAt,
+            },
+          },
+        },
+      },
+    });
+
+    if (session.caseId && (nextStatus === 'RESOLVED' || nextStatus === 'CLOSED')) {
+      await this.prisma.clientCase
+        .update({
+          where: { id: session.caseId },
+          data: { status: nextStatus === 'CLOSED' ? 'CLOSED' : 'RESOLVED' },
+        })
+        .catch(() => null);
+    }
+
+    await this.prisma.auditLog.create({
+      data: {
+        actorId: actor?.userId || null,
+        action: 'CALL_RESOLUTION_RECORDED',
+        resourceType: 'CALL_SESSION',
+        resourceId: internalSessionId,
+        metadata: {
+          referenceNumber: prevCtx.referenceNumber || prevCtx.caseReference || internalSessionId,
+          resolutionStatus: nextStatus,
+          actionTaken: dto.actionTaken || prevCtx.actionTaken || 'RESOLVED_BY_OFFICER',
+          resolutionNotes: dto.resolutionNotes || null,
+        },
+      },
+    });
+
+    return {
+      ok: true,
+      internalSessionId,
+      referenceNumber: prevCtx.referenceNumber || prevCtx.caseReference || internalSessionId,
+      resolutionStatus: nextStatus,
+      actionTaken: dto.actionTaken || prevCtx.actionTaken || 'RESOLVED_BY_OFFICER',
+      resolutionNotes: dto.resolutionNotes || null,
+      resolvedAt,
+      sessionStatus: updated.status,
+    };
   }
 
   // ---------------------------------------------------------------------------
@@ -2440,6 +2574,7 @@ export class VoiceService {
     rawText: string,
     lang = 'en',
     targetRate: 8000 | 24000 = 8000,
+    emotionalState?: string,
   ): Promise<Buffer> {
     const cleanText = String(rawText || '')
       .replace(/[*#_`]/g, '')
@@ -2450,10 +2585,11 @@ export class VoiceService {
       throw new BadRequestException('Text is required for speech synthesis.');
     }
 
+    const detectedEmotion = emotionalState || this.ai.detectEmotionalState(cleanText);
     const cleanLang = String(lang || 'en').trim().toLowerCase();
     const cacheKey = crypto
       .createHash('sha256')
-      .update(`${cleanLang}|${targetRate}|${cleanText}`)
+      .update(`${cleanLang}|${targetRate}|${detectedEmotion}|${cleanText}`)
       .digest('hex');
 
     const cached = this.ttsAudioCache.get(cacheKey);
@@ -2465,8 +2601,16 @@ export class VoiceService {
       throw new BadRequestException('Google Gemini AI key is not configured for human voice synthesis.');
     }
 
+    const emotionTone =
+      detectedEmotion === 'CRYING_OR_PANIC' || detectedEmotion === 'URGENT_TRAUMA'
+        ? 'Use an extra-gentle, deeply compassionate, slow, soothing, steady human counselor tone to calm a crying or frightened person and make them feel safe and supported. '
+        : detectedEmotion === 'DISTRESSED'
+          ? 'Use a calm, reassuring, empathetic human counselor tone. '
+          : '';
+
     const styleDirection =
-      cleanLang === 'ha' || cleanLang === 'hausa'
+      emotionTone +
+      (cleanLang === 'ha' || cleanLang === 'hausa'
         ? 'Speak like a warm, caring, real native Hausa human counselor from Kano/Katsina Nigeria, with authentic natural Hausa rising and falling tones (karin sauti), clear hooked consonants (ɓ, ɗ, ƙ), natural breathing pauses, and zero robotic stiffness'
         : cleanLang === 'yo' || cleanLang === 'yoruba'
           ? 'Speak like a warm, respectful native Yorùbá human counselor from Nigeria, with authentic Yorùbá high, mid, and low tonal contours and natural conversational cadence'
@@ -2476,7 +2620,7 @@ export class VoiceService {
               ? 'Speak like a warm, calm native Nigerian Fulfulde (Fulani) human counselor from Katsina/Adamawa, with authentic Fulfulde pronunciation (ɓ, ɗ, ƴ, ŋ) and respectful conversational rhythm'
               : cleanLang === 'pcm' || cleanLang === 'pidgin'
                 ? 'Speak like a warm, friendly, empathetic Nigerian human counselor speaking natural everyday Nigerian Pidgin clearly and respectfully'
-                : 'Speak like a warm, empathetic, clear Nigerian English human helpline counselor with natural conversational pacing';
+                : 'Speak like a warm, empathetic, clear Nigerian English human helpline counselor with natural conversational pacing');
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 45000);
