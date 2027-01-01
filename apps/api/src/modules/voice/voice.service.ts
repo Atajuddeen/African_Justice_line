@@ -871,12 +871,50 @@ export class VoiceService {
     }
 
     const country = await this.inferCountryByPhone(params.callerPhone);
+
+    // Check if this phone number has EVER called before (permanent Complainer File recognition!)
+    // If found, load their saved name, country, state & preferred language so we NEVER ask their name again!
+    const priorSession = await this.prisma.callSession.findFirst({
+      where: { callerPhoneHash: callerHash },
+      orderBy: { startedAt: 'desc' },
+    });
+    const priorCtx = (priorSession?.contextSnapshot && typeof priorSession.contextSnapshot === 'object'
+      ? priorSession.contextSnapshot
+      : {}) as Record<string, any>;
+    const priorProfile = priorCtx.callerProfile || null;
+    const returningUser =
+      !priorProfile?.fullName && normalizedPhone !== 'unknown'
+        ? await this.prisma.user.findFirst({
+            where: { phone: normalizedPhone },
+            select: { preferredLanguage: true, profile: { select: { fullName: true } } },
+          })
+        : null;
+
+    const returningFullName = returningUser?.profile?.fullName || null;
+    const recognizedName =
+      priorProfile?.fullName ||
+      (returningFullName && !/^Offline Phone Caller/i.test(returningFullName)
+        ? returningFullName
+        : null);
+    const recognizedProfile = recognizedName
+      ? {
+          fullName: recognizedName,
+          country: priorProfile?.country || country?.name || 'Nigeria',
+          state: priorProfile?.state || null,
+          phoneNumber: normalizedPhone,
+          recognizedReturningCaller: true,
+          previousCallsCount: Number(priorProfile?.previousCallsCount || 0) + 1,
+          lastSeenAt: new Date().toISOString(),
+        }
+      : null;
+
     const created = await this.prisma.callSession.create({
       data: {
         internalSessionId: `JL-CALL-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
         twilioCallSid: params.providerCallId,
         callerPhoneHash: callerHash,
         countryId: country?.id ?? null,
+        preferredLanguage: priorSession?.preferredLanguage || returningUser?.preferredLanguage || 'en',
         isSimulated: false,
         recordingEnabled: false,
         recordingConsent: false,
@@ -886,17 +924,97 @@ export class VoiceService {
           activeProvider: params.providerKey,
           previousProviders: [],
           carrier,
+          callerPhoneNumber: normalizedPhone,
+          callerProfile: recognizedProfile,
+          intakeCompleted: Boolean(recognizedProfile),
           turns: [],
         },
         events: {
           create: {
             eventType: `${params.providerKey}_CALL_STARTED`,
-            payload: { countryIso: country?.isoCode || 'NG', carrier },
+            payload: {
+              countryIso: country?.isoCode || 'NG',
+              carrier,
+              returningCallerRecognized: Boolean(recognizedProfile),
+            },
           },
         },
       },
     });
     return { session: created, resumedFromFailover: false, previousProvider: null };
+  }
+
+  /**
+   * Lists all currently active verified lawyers grouped into Free/Government vs Private
+   * so callers are always told the exact names and areas of available lawyers.
+   */
+  private async listAvailableLawyersByCategory() {
+    const lawyers = await this.prisma.lawyer.findMany({
+      where: {
+        verificationStatus: 'VERIFIED',
+        referralRestricted: false,
+        availability: { some: { isAcceptingCases: true } },
+      },
+      include: {
+        user: { select: { phone: true, profile: { select: { fullName: true } } } },
+        division: { select: { officialName: true } },
+        serviceTypes: true,
+      },
+      orderBy: { createdAt: 'asc' },
+      take: 20,
+    });
+    const mapped: Array<{
+      id: string;
+      lawyerCode: string;
+      fullLegalName: string;
+      phone: string | null;
+      area: string;
+      tier: 'PRIVATE' | 'FREE_GOVERNMENT';
+    }> = lawyers.map((l) => {
+      const types = (l.serviceTypes || []).map((st) => String(st.serviceType));
+      const isPrivateOnly =
+        types.includes('PRIVATE') &&
+        !types.includes('VOLUNTEER') &&
+        !types.includes('PRO_BONO') &&
+        !types.includes('LEGAL_AID');
+      return {
+        id: l.id,
+        lawyerCode: l.lawyerCode,
+        fullLegalName: l.fullLegalName || l.user?.profile?.fullName || 'Verified Lawyer',
+        phone: l.user?.phone || null,
+        area: l.division?.officialName || 'Nigeria',
+        tier: isPrivateOnly ? 'PRIVATE' : 'FREE_GOVERNMENT',
+      };
+    });
+    return {
+      freeGov: mapped.filter((l) => l.tier === 'FREE_GOVERNMENT'),
+      privateLawyers: mapped.filter((l) => l.tier === 'PRIVATE'),
+      all: mapped,
+    };
+  }
+
+  /**
+   * Extracts caller name, country, and state from natural intake speech
+   * (e.g., "My name is Musa from Katsina, Nigeria" or "Sunana Amina daga Katsina").
+   */
+  private extractCallerProfileFromSpeech(speech: string, phoneNumber: string, defaultCountry = 'Nigeria') {
+    const text = String(speech || '').trim();
+    const nameMatch = text.match(
+      /(?:my name is|i am|this is|sunana|suna na|oruko mi ni|orúkọ mi ni|aha m bu|aha m bụ|innde am ko|my name na)\s+([A-Za-zÀ-ÿ'’\-]+(?:\s+[A-Za-zÀ-ÿ'’\-]+)?)/i,
+    );
+    const stateMatch = text.match(
+      /\b(Katsina|Lagos|Abuja|FCT|Kano|Kaduna|Sokoto|Zamfara|Jigawa|Bauchi|Borno|Yobe|Adamawa|Taraba|Gombe|Niger|Kwara|Kogi|Benue|Plateau|Nasarawa|Oyo|Ogun|Osun|Ondo|Ekiti|Edo|Delta|Rivers|Bayelsa|Cross River|Akwa Ibom|Enugu|Anambra|Imo|Abia|Ebonyi)\b/i,
+    );
+    const countryMatch = text.match(/\b(Nigeria|Ghana|Kenya|South Africa|Uganda|Tanzania|Cameroon|Niger Republic)\b/i);
+    if (!nameMatch && !stateMatch) return null;
+    return {
+      fullName: nameMatch ? nameMatch[1].trim() : null,
+      state: stateMatch ? stateMatch[1].trim() : null,
+      country: countryMatch ? countryMatch[1].trim() : defaultCountry,
+      phoneNumber: normalizeAfricanPhone(phoneNumber),
+      recognizedReturningCaller: false,
+      lastSeenAt: new Date().toISOString(),
+    };
   }
 
   /**
@@ -1282,8 +1400,88 @@ export class VoiceService {
       };
     }
 
-    // 3. Record caller details (name/location/complaint) on first substantive utterance so every case has structured intake
+    // 2b. Handle explicit client consent to switch to another lawyer when the allocated lawyer did not pick up
+    if (prevCtx.awaitingLawyerSwitchConsent && prevCtx.proposedNextLawyer) {
+      const accepted =
+        digit === '1' || /\b(yes|accept|ok|okay|agree|switch|connect|eh|na yadda|yadda|bẹẹni|ee|eeye)\b/i.test(speech);
+      const declined =
+        digit === '2' || /\b(no|decline|cancel|stop|a'a|aa|rara|mba)\b/i.test(speech);
+      const nextLaw = prevCtx.proposedNextLawyer as {
+        fullLegalName: string;
+        phone: string;
+        area?: string;
+        tier?: string;
+      };
+      const confRoom = String(prevCtx.pendingConferenceRoom || `JL-CONF-${session.internalSessionId}`);
+      if (accepted) {
+        await this.prisma.callSession.update({
+          where: { id: session.id },
+          data: {
+            contextSnapshot: {
+              ...prevCtx,
+              awaitingLawyerSwitchConsent: false,
+              assignedLawyer: nextLaw,
+              actionTaken: `SWITCHED_TO_${nextLaw.fullLegalName.toUpperCase().replace(/\s+/g, '_')}`,
+            },
+          },
+        });
+        const dialRes = await Promise.race([
+          this.inviteLawyerIntoVonageConference(
+            confRoom,
+            [nextLaw.phone],
+            0,
+            `JusticeLine Africa live conference referral after client approved lawyer switch. Connecting you to the complainer now.`,
+            String(prevCtx.caseReference || ''),
+            session.internalSessionId,
+          ),
+          new Promise<{ ok: boolean }>((resolve) => setTimeout(() => resolve({ ok: false }), 3500)),
+        ]);
+        return {
+          provider: providerKey,
+          internalSessionId: session.internalSessionId,
+          action: 'BRIDGE_CALL',
+          conferenceRoom: confRoom,
+          transferTo: nextLaw.phone,
+          transfer: {
+            type: 'conference',
+            conferenceRoom: confRoom,
+            phoneNumber: nextLaw.phone,
+            lawyerName: nextLaw.fullLegalName,
+          },
+          matchedLawyer: nextLaw,
+          lawyerDialed: dialRes,
+          say: `Thank you for confirming. I am now calling ${nextLaw.fullLegalName} (${nextLaw.area || 'Nigeria'}) and connecting both of you into the live conference call. Please stay on the line.`,
+        };
+      }
+      if (declined) {
+        await this.prisma.callSession.update({
+          where: { id: session.id },
+          data: {
+            contextSnapshot: {
+              ...prevCtx,
+              awaitingLawyerSwitchConsent: false,
+              actionTaken: 'CLIENT_DECLINED_LAWYER_SWITCH_CALLBACK_LOGGED',
+            },
+          },
+        });
+        return {
+          provider: providerKey,
+          internalSessionId: session.internalSessionId,
+          action: 'CALLBACK_LOGGED',
+          say: `Understood. We have kept your case open under reference ${prevCtx.caseReference || session.internalSessionId} and logged a priority callback for your original lawyer.`,
+        };
+      }
+    }
+
+    // 3. Record & permanently save caller profile (name, country, state, phone number) so returning callers are recognized automatically!
     if (speech && !intakeCompleted) {
+      const parsedProfile = this.extractCallerProfileFromSpeech(speech, caller, 'Nigeria');
+      const mergedProfile = {
+        ...(prevCtx.callerProfile || {}),
+        ...(parsedProfile || {}),
+        phoneNumber: normalizeAfricanPhone(caller),
+        lastSeenAt: new Date().toISOString(),
+      };
       await this.prisma.callSession.update({
         where: { id: session.id },
         data: {
@@ -1291,10 +1489,26 @@ export class VoiceService {
             ...prevCtx,
             intakeCompleted: true,
             awaitingCallerIntake: false,
+            callerPhoneNumber: normalizeAfricanPhone(caller),
+            callerProfile: mergedProfile,
             callerIntakeStatement: speech.slice(0, 500),
           },
         },
       });
+      if (parsedProfile?.fullName && caller !== 'unknown') {
+        const matchedUser = await this.prisma.user.findFirst({
+          where: { phone: normalizeAfricanPhone(caller) },
+          select: { id: true },
+        });
+        if (matchedUser) {
+          await this.prisma.userProfile
+            .updateMany({
+              where: { userId: matchedUser.id },
+              data: { fullName: parsedProfile.fullName },
+            })
+            .catch(() => null);
+        }
+      }
     }
 
     const tierChoiceFromInput = this.extractLawyerTierPreference(speech, digit, awaitingTier);
@@ -1332,32 +1546,80 @@ export class VoiceService {
         const isHausa =
           session.preferredLanguage === 'ha' ||
           /\b(lauya|fyade|fyaɗe|katsina|sannu|dan sanda|ɗan sanda|taimako|hada|haɗa)\b/i.test(effectiveSummary);
+        const avail = await this.listAvailableLawyersByCategory();
+        const freeNames = avail.freeGov.map((l) => `${l.fullLegalName} (${l.area})`).join(', ') || 'On-duty Legal Aid Lawyer';
+        const privNames = avail.privateLawyers.map((l) => `${l.fullLegalName} (${l.area})`).join(', ') || 'On-duty Private Lawyer';
         return {
           provider: providerKey,
           internalSessionId: session.internalSessionId,
           callerIdCode: matched.callerIdCode,
           action: 'ASK_LAWYER_TIER',
           awaitingLawyerTierChoice: true,
+          availableLawyers: { freeGovernment: avail.freeGov, private: avail.privateLawyers },
           transferTo: null,
           say: isHausa
-            ? "Kafin in haɗa ka da lauya, don Allah zaɓi nau'in lauya: Danna 1 ko ka ce Kyauta don Lauyan Gwamnati ko na Kyauta, ko danna 2 ko ka ce Private don Lauya mai Zaman Kansa (ana biyan kuɗin aiki)."
-            : 'Before I connect you to a verified lawyer, please choose: Press 1 or say Free for a Free Government Legal Aid Lawyer, or press 2 or say Private for a Private Paid Lawyer (private legal fees apply).',
+            ? `Kafin in haɗa ka da lauya, zaɓi nau'in lauya: Danna 1 ko ka ce Kyauta don Lauyan Gwamnati ko na Kyauta — waɗanda suke nan yanzu su ne: ${freeNames}. Ko danna 2 ko ka ce Private don Lauya mai Zaman Kansa — wanda yake nan yanzu shi ne: ${privNames}.`
+            : `Before I connect you, please choose your lawyer type: Press 1 or say Free for a Free Government Legal Aid Lawyer — available now: ${freeNames}. Or press 2 or say Private for a Private Lawyer — available now: ${privNames}.`,
         };
       }
 
       const tierLabel =
         matched?.selectedTier === 'PRIVATE'
-          ? 'Private Paid Lawyer'
+          ? 'Private Lawyer'
           : 'Free / Government Legal Aid Lawyer';
+      const lawyerName = matched?.matchedLawyer?.fullLegalName || `Verified ${tierLabel}`;
+      const lawyerArea = matched?.matchedLawyer?.area || 'Nigeria';
       const lawyerMsg = matched?.matchedLawyer
-        ? `Matched verified ${tierLabel}: ${matched.matchedLawyer.fullLegalName} (${matched.matchedLawyer.area}).`
+        ? `I have selected ${lawyerName}, a verified ${tierLabel} in ${lawyerArea}.`
         : `Queued for the nearest available ${tierLabel}.`;
       const orgMsg = matched?.matchedHumanRightsOrgs?.[0]
-        ? ` Local partner organisation: ${matched.matchedHumanRightsOrgs[0].name}.`
+        ? ` Local human-rights partner: ${matched.matchedHumanRightsOrgs[0].name}.`
         : '';
       const conferenceRoom = matched?.caseReference
         ? `JL-CONF-${matched.caseReference.replace(/[^A-Z0-9-]/gi, '')}`
         : `JL-CONF-${session.internalSessionId}`;
+
+      // ACTUALLY DIAL THE LAWYER'S REAL PHONE NUMBER NOW (works for BOTH Voicebip & Vonage!)
+      let lawyerDialed: { ok: boolean; dialedPhone?: string; callUuid?: string } = { ok: false };
+      if (matched?.bridgePhone && providerKey !== 'VONAGE_VOICE') {
+        lawyerDialed = await Promise.race([
+          this.inviteLawyerIntoVonageConference(
+            conferenceRoom,
+            matched.sameCategoryFailoverPhones?.length ? matched.sameCategoryFailoverPhones : [matched.bridgePhone],
+            0,
+            `JusticeLine Africa live conference referral. Case ${matched?.caseReference || ''}. Caller ${(prevCtx.callerProfile?.fullName || matched?.callerIdCode || 'Client')}. Connecting you directly to the complainer now.`,
+            String(matched?.caseReference || ''),
+            session.internalSessionId,
+          ),
+          new Promise<{ ok: boolean }>((resolve) => setTimeout(() => resolve({ ok: false }), 3500)),
+        ]);
+      }
+
+      // Persist assigned lawyer & conference room into the permanent Call Record
+      await this.prisma.callSession.update({
+        where: { id: session.id },
+        data: {
+          contextSnapshot: {
+            ...prevCtx,
+            awaitingLawyerTierChoice: false,
+            pendingConferenceRoom: conferenceRoom,
+            assignedLawyer: matched?.matchedLawyer
+              ? {
+                  fullLegalName: lawyerName,
+                  area: lawyerArea,
+                  tier: matched.selectedTier,
+                  phone: matched.bridgePhone,
+                  conferenceRoom,
+                }
+              : null,
+            actionTaken: matched?.bridgePhone
+              ? `CONFERENCE_BRIDGED_TO_${lawyerName.toUpperCase().replace(/\s+/g, '_')}`
+              : 'QUEUED_FOR_LAWYER_CALLBACK',
+            resolutionStatus: matched?.bridgePhone ? 'ESCALATED_TO_LAWYER' : 'IN_PROGRESS',
+          },
+        },
+      });
+
       return {
         provider: providerKey,
         internalSessionId: session.internalSessionId,
@@ -1367,11 +1629,13 @@ export class VoiceService {
         selectedTier: matched?.selectedTier,
         conferenceRoom,
         action: matched?.bridgePhone ? 'BRIDGE_CALL' : 'SAY',
+        lawyerDialed,
         transfer: matched?.bridgePhone
           ? {
               type: 'conference',
               conferenceRoom,
               phoneNumber: matched.bridgePhone,
+              lawyerName,
               sequentialFailoverNumbers: matched.sameCategoryFailoverPhones,
             }
           : null,
@@ -1384,7 +1648,7 @@ export class VoiceService {
         matchedLawyer: matched?.matchedLawyer,
         matchedHumanRightsOrgs: matched?.matchedHumanRightsOrgs,
         say: matched?.bridgePhone
-          ? `${lawyerMsg}${orgMsg} Your case reference is ${matched?.caseReference}. Connecting you and your verified lawyer together into a live JusticeLine conference call now. Please stay on the line.`
+          ? `${lawyerMsg}${orgMsg} Your case reference is ${matched?.caseReference}. I am calling ${lawyerName} now to connect both of you in a live conference call — please stay on the line. If ${lawyerName} is unable to pick up, I will ask your permission before switching to another verified lawyer.`
           : `${lawyerMsg}${orgMsg} Your case reference is ${matched?.caseReference}. ${matched?.crossCategoryPrompt || ''}`.trim(),
       };
     }
@@ -1454,14 +1718,22 @@ export class VoiceService {
       };
     }
 
+    const recognizedCaller = prevCtx.callerProfile?.fullName
+      ? prevCtx.callerProfile
+      : null;
+
     return {
       provider: providerKey,
       internalSessionId: session.internalSessionId,
       resumedFromFailover,
       previousProvider,
-      say: resumedFromFailover
-        ? `Welcome back to JusticeLine Africa Child Protection and Legal Helpline. We resumed your conversation in ${session.preferredLanguage}. Please share your name, location, and complaint, or press star to change language.`
-        : 'Welcome to JusticeLine Africa — Child Protection First and Legal Assistance for All. If a child or anyone is in immediate physical danger, hang up and dial 1 1 2. Select your language before we collect your name, location, and complaint: Press 1 English. Danna 2 don Hausa. Te 3 fun Yoruba. Pia 4 maka Igbo. Biddu 5 ngam Fulfulde. Press 6 Pidgin. Press 9 for urgent Child Protection.',
+      returningCallerRecognized: Boolean(recognizedCaller),
+      callerProfile: recognizedCaller,
+      say: recognizedCaller
+        ? `Welcome back to JusticeLine Africa, ${recognizedCaller.fullName}${recognizedCaller.state ? ` from ${recognizedCaller.state}` : ''}${recognizedCaller.country ? `, ${recognizedCaller.country}` : ''}. We already have your file on record, so you do not need to repeat your name. Child Protection is our default priority and we assist across all legal fields. How can we help you today? Press star anytime to change language.`
+        : resumedFromFailover
+          ? `Welcome back to JusticeLine Africa Child Protection and Legal Helpline. We resumed your conversation in ${session.preferredLanguage}. Please share your name, country, location, and complaint, or press star to change language.`
+          : 'Welcome to JusticeLine Africa — Child Protection First and Legal Assistance for All legal matters. If a child or anyone is in immediate physical danger, hang up and dial 1 1 2. Select your language before we record your name, country, state, and complaint: Press 1 English. Danna 2 don Hausa. Te 3 fun Yoruba. Pia 4 maka Igbo. Biddu 5 ngam Fulfulde. Press 6 Pidgin. Press 9 for urgent Child Protection.',
     };
   }
 
@@ -1548,6 +1820,7 @@ export class VoiceService {
           0,
           `JusticeLine Africa live conference referral. Case ${(res as any).caseReference || ''}. Caller ${(res as any).callerIdCode || ''}. Connecting you to the complainer now without cutting off.`,
           String((res as any).caseReference || ''),
+          String((res as any).internalSessionId || ''),
         ),
         new Promise((resolve) => setTimeout(resolve, 3500)),
       ]);
@@ -1588,6 +1861,7 @@ export class VoiceService {
     attemptIndex: number,
     briefAnnouncement: string,
     caseReference = '',
+    internalSessionId = '',
   ): Promise<{ ok: boolean; dialedPhone?: string; callUuid?: string }> {
     try {
       const targetPhone = failoverPhones[attemptIndex];
@@ -1618,7 +1892,7 @@ export class VoiceService {
         vg.phoneNumber ? normalizeAfricanPhone(String(vg.phoneNumber)) : '12345678901'
       ).replace(/^\+/, '');
 
-      const failoverEventUrl = `${cfg.apiUrl.replace(/\/+$/, '')}/api/v1/voice/vonage/conference-failover?conf=${encodeURIComponent(conferenceRoom)}&phones=${encodeURIComponent(failoverPhones.join(','))}&attempt=${attemptIndex}&caseRef=${encodeURIComponent(caseReference)}`;
+      const failoverEventUrl = `${cfg.apiUrl.replace(/\/+$/, '')}/api/v1/voice/vonage/conference-failover?conf=${encodeURIComponent(conferenceRoom)}&phones=${encodeURIComponent(failoverPhones.join(','))}&attempt=${attemptIndex}&caseRef=${encodeURIComponent(caseReference)}&sid=${encodeURIComponent(internalSessionId)}`;
 
       const res = await fetch('https://api.nexmo.com/v1/calls', {
         method: 'POST',
@@ -1646,18 +1920,19 @@ export class VoiceService {
   }
 
   /**
-   * Automatic Zero-Drop Conference Failover Handler:
-   * Called by Vonage when Lawyer #1 is busy, unanswered, rejected, or switched off.
-   * Immediately dials the next same-category verified lawyer into the SAME live conference room
-   * while the complainer stays on the line uninterrupted.
+   * Client-Consent Conference Failover Handler:
+   * Called by Vonage when the allocated lawyer is busy, unanswered, rejected, or switched off.
+   * NEVER silently switches lawyers without asking the client — instead records the next
+   * available lawyer on the session and returns an explicit consent prompt asking the client
+   * to accept switching to the next verified lawyer!
    */
   async handleVonageConferenceFailover(
-    query: { conf?: string; phones?: string; attempt?: string; caseRef?: string },
+    query: { conf?: string; phones?: string; attempt?: string; caseRef?: string; sid?: string },
     body: { status?: string },
   ) {
     const status = String(body?.status || '').toLowerCase();
-    const shouldFailover = ['busy', 'unanswered', 'rejected', 'timeout', 'failed'].includes(status);
-    if (!shouldFailover || !query.conf || !query.phones) {
+    const shouldOfferSwitch = ['busy', 'unanswered', 'rejected', 'timeout', 'failed'].includes(status);
+    if (!shouldOfferSwitch || !query.conf || !query.phones) {
       return { ok: true, status, action: 'NO_FAILOVER_NEEDED' };
     }
 
@@ -1670,21 +1945,46 @@ export class VoiceService {
       return { ok: true, status, action: 'ALL_SAME_CATEGORY_LAWYERS_TRIED' };
     }
 
-    const dial = await this.inviteLawyerIntoVonageConference(
-      query.conf,
-      phones,
-      nextAttempt,
-      `JusticeLine Africa automatic failover conference referral. Case ${query.caseRef || ''}. The previous lawyer was unavailable. Connecting you live to the complainer now.`,
-      query.caseRef || '',
-    );
+    const nextPhone = normalizeAfricanPhone(phones[nextAttempt]);
+    const avail = await this.listAvailableLawyersByCategory();
+    const nextLawyer = avail.all.find(
+      (l) => l.phone && normalizeAfricanPhone(l.phone) === nextPhone,
+    ) || {
+      fullLegalName: 'Next Available Verified Lawyer',
+      phone: nextPhone,
+      area: 'Nigeria',
+      tier: 'FREE_GOVERNMENT',
+    };
+
+    if (query.sid) {
+      const session = await this.prisma.callSession.findUnique({
+        where: { internalSessionId: query.sid },
+      });
+      if (session) {
+        const prevCtx = (session.contextSnapshot as Record<string, any>) || {};
+        await this.prisma.callSession.update({
+          where: { id: session.id },
+          data: {
+            contextSnapshot: {
+              ...prevCtx,
+              awaitingLawyerSwitchConsent: true,
+              pendingConferenceRoom: query.conf,
+              proposedNextLawyer: nextLawyer,
+              actionTaken: `ALLOCATED_LAWYER_${status.toUpperCase()}_AWAITING_CLIENT_SWITCH_CONSENT`,
+            },
+          },
+        });
+      }
+    }
+
     return {
-      ok: dial.ok,
+      ok: true,
       status,
-      action: 'FAILOVER_DIALED_NEXT_LAWYER',
+      action: 'AWAITING_CLIENT_CONSENT_TO_SWITCH_LAWYER',
       conferenceRoom: query.conf,
       nextAttempt,
-      dialedPhone: dial.dialedPhone,
-      callUuid: dial.callUuid,
+      proposedNextLawyer: nextLawyer,
+      consentPrompt: `The allocated lawyer is currently unable to pick up the call (${status}). Another verified lawyer, ${nextLawyer.fullLegalName} (${nextLawyer.area}), is available now. Press 1 or say YES if you accept for me to switch and call ${nextLawyer.fullLegalName} for you, or press 2 or say NO to leave a priority callback message.`,
     };
   }
 
