@@ -953,6 +953,7 @@ export class VoiceService {
       where: {
         verificationStatus: 'VERIFIED',
         referralRestricted: false,
+        isTestRecord: false,
         availability: { some: { isAcceptingCases: true } },
       },
       include: {
