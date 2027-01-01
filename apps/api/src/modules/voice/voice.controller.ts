@@ -34,6 +34,104 @@ export class VoiceController {
     return this.voiceService.handleRegionalJsonVoiceWebhook('VOICEBIP_VOICE', body);
   }
 
+  // 1b. Voicebip "Bring Your Own Model" (OpenAI-compatible /chat/completions endpoint)
+  // Gives JusticeLine Africa 100% direct end-to-end control of every phone turn on +234 201 350 1097
+  // (14 verified Nigerian statutes, Gemini/Groq/NVIDIA specialist routing, returning-caller memory,
+  //  trauma-informed empathy, named Katsina lawyers & permanent Neon Postgres Call Records).
+  @Public()
+  @Post(['voicebip/llm/chat/completions', 'voicebip/llm'])
+  async voicebipCustomLlm(
+    @Body() body: any,
+    @Req() req: { headers?: Record<string, string | string[] | undefined> },
+    @Res() res: any,
+  ) {
+    const messages: Array<{ role?: string; content?: any }> = Array.isArray(body?.messages)
+      ? body.messages
+      : [];
+    const lastUserMsg = [...messages].reverse().find((m) => m?.role === 'user');
+    const extractContent = (c: any): string => {
+      if (typeof c === 'string') return c;
+      if (Array.isArray(c)) {
+        return c
+          .map((p) => (typeof p === 'string' ? p : p?.text || ''))
+          .filter(Boolean)
+          .join(' ');
+      }
+      return '';
+    };
+    const userText = extractContent(lastUserMsg?.content).trim();
+    const hdr = req?.headers || {};
+    const callerFrom =
+      body?.call?.from ||
+      body?.metadata?.from ||
+      body?.from ||
+      body?.caller ||
+      (hdr['x-caller-number'] as string) ||
+      (hdr['x-voicebip-from'] as string) ||
+      'unknown';
+    const callId =
+      body?.call?.id ||
+      body?.metadata?.call_id ||
+      body?.call_id ||
+      (hdr['x-call-id'] as string) ||
+      (hdr['x-voicebip-call-id'] as string) ||
+      undefined;
+
+    const webhookRes = await this.voiceService.handleRegionalJsonVoiceWebhook('VOICEBIP_VOICE', {
+      callId,
+      from: callerFrom,
+      speech: userText,
+    });
+
+    const replyText = String(webhookRes?.say || 'How can JusticeLine Africa help you today?').trim();
+    const modelName = String(body?.model || 'justiceline-africa-v1');
+    const completionId = `chatcmpl-jl-${Date.now()}`;
+    const created = Math.floor(Date.now() / 1000);
+
+    if (body?.stream === true) {
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      const chunk1 = {
+        id: completionId,
+        object: 'chat.completion.chunk',
+        created,
+        model: modelName,
+        choices: [{ index: 0, delta: { role: 'assistant', content: replyText }, finish_reason: null }],
+      };
+      const chunk2 = {
+        id: completionId,
+        object: 'chat.completion.chunk',
+        created,
+        model: modelName,
+        choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+      };
+      res.write(`data: ${JSON.stringify(chunk1)}\n\n`);
+      res.write(`data: ${JSON.stringify(chunk2)}\n\n`);
+      res.write('data: [DONE]\n\n');
+      return res.end();
+    }
+
+    return res.status(200).json({
+      id: completionId,
+      object: 'chat.completion',
+      created,
+      model: modelName,
+      choices: [
+        {
+          index: 0,
+          message: { role: 'assistant', content: replyText },
+          finish_reason: 'stop',
+        },
+      ],
+      usage: {
+        prompt_tokens: Math.ceil(userText.length / 4),
+        completion_tokens: Math.ceil(replyText.length / 4),
+        total_tokens: Math.ceil((userText.length + replyText.length) / 4),
+      },
+    });
+  }
+
   // 2. 9bits Technologies (Nigeria / West Africa CPaaS Voice Webhook)
   @Public()
   @Post('9bits/webhook')
