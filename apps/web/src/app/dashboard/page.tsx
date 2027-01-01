@@ -151,6 +151,11 @@ export default function DashboardPage() {
   const [outboundLang, setOutboundLang] = useState('en');
   const [outboundCalling, setOutboundCalling] = useState(false);
   const [outboundResult, setOutboundResult] = useState<any>(null);
+  const [bridgeClientPhone, setBridgeClientPhone] = useState('');
+  const [bridgeLawyerPhone, setBridgeLawyerPhone] = useState('+2348069056081');
+  const [bridgeCaseRef, setBridgeCaseRef] = useState('');
+  const [bridgingConference, setBridgingConference] = useState(false);
+  const [bridgeResult, setBridgeResult] = useState<any>(null);
   const [simUtterance, setSimUtterance] = useState('');
   const [simReply, setSimReply] = useState<any>(null);
   const [simTranscript, setSimTranscript] = useState<Array<{ speaker: string; messageId?: string; text: string }>>([]);
@@ -544,6 +549,40 @@ export default function DashboardPage() {
       setError(err.message || 'Failed to start live AI phone call.');
     } finally {
       setOutboundCalling(false);
+    }
+  }
+
+  async function handleBridgeConferenceCall(e: React.FormEvent) {
+    e.preventDefault();
+    if (!bridgeClientPhone.trim() || !bridgeLawyerPhone.trim()) return;
+    setError('');
+    setNotice('');
+    setBridgeResult(null);
+    setBridgingConference(true);
+    try {
+      const backupPhones =
+        bridgeLawyerPhone === '+2348069056081'
+          ? ['+2348163897409']
+          : bridgeLawyerPhone === '+2348163897409'
+            ? ['+2348069056081']
+            : [];
+      const res = await apiFetch('/voice/conference/bridge', {
+        method: 'POST',
+        body: JSON.stringify({
+          complainerPhone: bridgeClientPhone.trim(),
+          lawyerPhone: bridgeLawyerPhone.trim(),
+          backupLawyerPhones: backupPhones,
+          caseReference: bridgeCaseRef.trim() || undefined,
+        }),
+      });
+      setBridgeResult(res);
+      setNotice(
+        `Live conference bridge started (Room: ${res.conferenceRoom}). Both the client and verified lawyer phones are ringing now.`,
+      );
+    } catch (err: any) {
+      setError(err.message || 'Failed to start live conference call bridge.');
+    } finally {
+      setBridgingConference(false);
     }
   }
 
@@ -1985,6 +2024,72 @@ export default function DashboardPage() {
                       <code>{outboundResult.callUuid}</code>
                     </div>
                   )}
+
+                  {/* Instant Live 2-Way Client <-> Verified Lawyer Conference Bridge */}
+                  <div className="mt-5 border-t border-emerald-200 pt-5">
+                    <h3 className="text-xs font-extrabold uppercase tracking-wider text-emerald-900">
+                      Instant Client ↔ Verified Lawyer Live Conference Bridge
+                    </h3>
+                    <p className="mt-1 text-xs text-slate-600">
+                      Calls <strong>both</strong> the complainer&apos;s phone and the selected verified lawyer&apos;s phone simultaneously via Vonage and joins both into one live conference room without cutting off.
+                    </p>
+                    <form onSubmit={handleBridgeConferenceCall} className="mt-3 grid gap-3 sm:grid-cols-4">
+                      <div>
+                        <label className="mb-1 block text-[11px] font-semibold text-slate-700">
+                          Client Phone Number
+                        </label>
+                        <input
+                          required
+                          value={bridgeClientPhone}
+                          onChange={(e) => setBridgeClientPhone(e.target.value)}
+                          placeholder="+23480..."
+                          className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] font-semibold text-slate-700">
+                          Verified Lawyer to Connect
+                        </label>
+                        <select
+                          value={bridgeLawyerPhone}
+                          onChange={(e) => setBridgeLawyerPhone(e.target.value)}
+                          className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+                        >
+                          <option value="+2348069056081">Barr. Abdullahi Tajuddeen (Free/Gov · Katsina)</option>
+                          <option value="+2348163897409">Barr. Ahmad Abdullahi (Free/Gov · Katsina)</option>
+                          <option value="+2348086791480">Barr. Anas Mannir Sanusi (Private · Katsina)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] font-semibold text-slate-700">
+                          Case Reference (Optional)
+                        </label>
+                        <input
+                          value={bridgeCaseRef}
+                          onChange={(e) => setBridgeCaseRef(e.target.value)}
+                          placeholder="JL-NG-2027-..."
+                          className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+                        />
+                      </div>
+                      <div className="flex items-end">
+                        <button
+                          type="submit"
+                          disabled={bridgingConference}
+                          className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-brand-700 px-4 py-2.5 text-xs font-bold text-white shadow-sm transition hover:bg-brand-800 disabled:opacity-50"
+                        >
+                          <PhoneCall className="h-3.5 w-3.5" />
+                          {bridgingConference ? 'Connecting Conference...' : 'Connect Conference Now'}
+                        </button>
+                      </div>
+                    </form>
+                    {bridgeResult && (
+                      <div className="mt-3 rounded-xl border border-brand-200 bg-brand-50 p-3 text-xs text-brand-950">
+                        <strong>Live Conference Room:</strong> <code>{bridgeResult.conferenceRoom}</code> ·{' '}
+                        Client leg: <strong>{bridgeResult.complainerLeg?.ok ? 'Ringing' : 'Queued'}</strong> ·{' '}
+                        Lawyer leg: <strong>{bridgeResult.lawyerLeg?.ok ? 'Ringing' : 'Queued'}</strong>
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
 
