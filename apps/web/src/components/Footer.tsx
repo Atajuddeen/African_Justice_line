@@ -18,8 +18,8 @@ export function Footer() {
           </p>
           <p className="mt-2.5 text-xs font-bold text-emerald-400">
             Live Nigeria Helpline:{' '}
-            <a href="tel:+2342013501097" className="underline hover:text-emerald-300">
-              +234 201 350 1097
+            <a href="tel:+2342013502001" className="underline hover:text-emerald-300">
+              +234 201 350 2001
             </a>
           </p>
           <p className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-[11px] leading-relaxed text-amber-200">

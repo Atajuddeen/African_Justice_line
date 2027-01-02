@@ -167,7 +167,7 @@ export class VoiceService {
     });
 
     const primary = chain.activeProvider;
-    const primaryNumber = primary?.number || '+234 201 350 1097';
+    const primaryNumber = primary?.number || '+234 201 350 2001';
     const primaryName = primary?.number ? primary.name : 'Voicebip (+234 Live Nigeria AI Helpline)';
 
     const regionalNumbers = [

@@ -154,10 +154,10 @@ export default function HomePage() {
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <a
-                href="tel:+2342013501097"
+                href="tel:+2342013502001"
                 className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-emerald-800"
               >
-                <PhoneCall className="h-4 w-4" /> Call Live Helpline: +234 201 350 1097
+                <PhoneCall className="h-4 w-4" /> Call Live Helpline: +234 201 350 2001
               </a>
               <Link
                 href="/learn"
