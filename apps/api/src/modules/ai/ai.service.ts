@@ -21,7 +21,17 @@ export interface StructuredLegalResponse {
   providerUsed: string | null;
   routingStrategy?: string;
   detectedLanguage?: string;
-  emotionalState?: 'CALM' | 'DISTRESSED' | 'CRYING_OR_PANIC' | 'URGENT_TRAUMA';
+  emotionalState?:
+    | 'CALM'
+    | 'DISTRESSED'
+    | 'CRYING_OR_PANIC'
+    | 'URGENT_TRAUMA'
+    | 'SEXUAL_VIOLENCE_SENSITIVE'
+    | 'MEDICAL_PATIENT_CARE'
+    | 'ANGRY_FRUSTRATED'
+    | 'GRIEF_HOPELESS'
+    | 'CONFUSED_ANXIOUS'
+    | 'GRATEFUL_RELIEVED';
   failoverAttempts: Array<{ provider: string; status: string }>;
   privacyProtection: {
     outboundPiiRedactedCount: number;
@@ -480,16 +490,41 @@ export class AiOrchestrationService {
   }
 
   /**
-   * Detects caller emotional distress (crying, panic, fear, trauma) across English,
-   * Hausa, Yorùbá, Igbo, Fulfulde, Nigerian Pidgin, and French so the AI and human
-   * voice TTS immediately switch to a calm, compassionate, trauma-informed de-escalation tone.
+   * Detects the full spectrum of human emotions across English, Hausa, Yorùbá, Igbo,
+   * Fulfulde, Nigerian Pidgin, and French so both AI text and human voice TTS adapt
+   * with authentic patience, warmth, dignity, and trauma-informed care.
    */
-  detectEmotionalState(text: string): 'CALM' | 'DISTRESSED' | 'CRYING_OR_PANIC' | 'URGENT_TRAUMA' {
+  detectEmotionalState(
+    text: string,
+  ):
+    | 'CALM'
+    | 'DISTRESSED'
+    | 'CRYING_OR_PANIC'
+    | 'URGENT_TRAUMA'
+    | 'SEXUAL_VIOLENCE_SENSITIVE'
+    | 'MEDICAL_PATIENT_CARE'
+    | 'ANGRY_FRUSTRATED'
+    | 'GRIEF_HOPELESS'
+    | 'CONFUSED_ANXIOUS'
+    | 'GRATEFUL_RELIEVED' {
     const lower = String(text || '').toLowerCase();
+
+    const sexualTraumaSignals = [
+      'raped', 'rape', 'sexual assault', 'sexual abuse', 'molested', 'defiled', 'defilement',
+      'touched inappropriately', 'harassed sexually', 'fyade', 'fyaɗe', 'cin zarafi',
+      'ifinipabanilopo', 'ifipabanilopo', 'mmeko nwoke', 'sexual', 'sexually',
+    ];
+    if (sexualTraumaSignals.some((w) => lower.includes(w))) return 'SEXUAL_VIOLENCE_SENSITIVE';
+
+    const medicalSignals = [
+      'bleeding', 'injured', 'wound', 'hospital', 'doctor', 'pain', 'hurt badly', 'broken bone',
+      'pregnant', 'sick', 'patient', 'ciwo', 'jini', 'asibiti', 'rauni', 'ogbe', 'meru ahu',
+    ];
+    if (medicalSignals.some((w) => lower.includes(w))) return 'MEDICAL_PATIENT_CARE';
+
     const traumaSignals = [
-      'raped', 'rape', 'sexual assault', 'molested', 'fyade', 'fyaɗe', 'ifinipabanilopo',
-      'child abuse', 'abused', 'beaten', 'beating', 'torture', 'bleeding', 'threatened to kill',
-      'hurt my child', 'assaulted', 'domestic violence',
+      'child abuse', 'abused', 'beaten', 'beating', 'torture', 'threatened to kill',
+      'hurt my child', 'assaulted', 'domestic violence', 'kidnapped', 'trafficking',
     ];
     if (traumaSignals.some((w) => lower.includes(w))) return 'URGENT_TRAUMA';
 
@@ -501,10 +536,31 @@ export class AiOrchestrationService {
     ];
     if (cryingSignals.some((w) => lower.includes(w))) return 'CRYING_OR_PANIC';
 
-    const distressSignals = [
-      'worried', 'upset', 'unfair', 'arrested', 'detained', 'extortion', 'bribe',
-      'zalunci', 'matsala', 'wahala', 'nsogbu', 'danger', 'threat',
+    const griefSignals = [
+      'died', 'killed', 'lost my', 'hopeless', 'give up', 'devastated', 'heartbroken',
+      'mutuwa', 'rasuwa', 'bakin ciki', 'baƙin ciki', 'ibanuje', 'mwute',
     ];
+    if (griefSignals.some((w) => lower.includes(w))) return 'GRIEF_HOPELESS';
+
+    const angerSignals = [
+      'angry', 'furious', 'unfair', 'cheated', 'extortion', 'bribe', 'wicked', 'corrupt',
+      'fushi', 'zalunci', 'cuta', 'ibinu', 'iwe', 'vex', 'vexed',
+    ];
+    if (angerSignals.some((w) => lower.includes(w))) return 'ANGRY_FRUSTRATED';
+
+    const confusedSignals = [
+      'confused', 'don\'t understand', 'dont understand', 'unsure', 'worried', 'nervous',
+      'ban gane ba', 'rudani', 'damuwa', 'wahala', 'nsogbu',
+    ];
+    if (confusedSignals.some((w) => lower.includes(w))) return 'CONFUSED_ANXIOUS';
+
+    const gratefulSignals = [
+      'thank you', 'thanks', 'appreciate', 'grateful', 'relieved', 'nagode', 'na gode',
+      'e se', 'ẹ ṣé', 'daalu', 'daalụ', 'useko', 'barka',
+    ];
+    if (gratefulSignals.some((w) => lower.includes(w))) return 'GRATEFUL_RELIEVED';
+
+    const distressSignals = ['upset', 'arrested', 'detained', 'matsala', 'danger', 'threat'];
     if (distressSignals.some((w) => lower.includes(w))) return 'DISTRESSED';
 
     return 'CALM';
@@ -599,11 +655,23 @@ export class AiOrchestrationService {
                   : 'IMPORTANT ENGLISH HUMANIZED FLUENCY RULE: Respond in warm, fluent, natural conversational Nigerian English as a caring human counselor speaks aloud — avoid robotic markdown symbols (no **, ###, ---) so it sounds completely natural when spoken on a phone call, while keeping official Nigerian Act names, section numbers, and Naira amounts exact.';
 
     const emotionInstruction =
-      emotionalState === 'CRYING_OR_PANIC' || emotionalState === 'URGENT_TRAUMA'
-        ? 'CRITICAL TRAUMA-INFORMED EMPATHY & JUSTICE REASSURANCE: The caller appears to be crying, frightened, or experiencing serious trauma. Start IMMEDIATELY with 1-2 gentle, warm, deeply calming sentences in their own language (e.g., "Please take a slow breath — you are safe speaking with us, you are not alone, and we are listening with care"). Calm them down first before legal details. Reassure them clearly and truthfully that under Nigerian law (Child’s Rights Act, VAPP Act 2015, Anti-Torture Act 2017, Police Act 2020, and CFRN 1999), offences committed against them or their child are serious crimes that can be formally reported, investigated by the proper authorities (Police, NAPTIP, NHRC, Child Protection Agency), and prosecuted in court — and that JusticeLine Africa records their complaint with an official Reference Number and connects serious cases to a verified human-rights or child-protection lawyer to help pursue justice lawfully. Never guarantee a court verdict, never blame the victim, and keep sentences warm, steady, and supportive.'
-        : emotionalState === 'DISTRESSED'
-          ? 'EMPATHY INSTRUCTION: Begin with a brief, calm, reassuring acknowledgement of the caller’s stress in their own language, assure them that their rights are protected under Nigerian law and their complaint is being recorded with a Reference Number for follow-up, then give clear, calm legal steps.'
-          : 'TONE INSTRUCTION: Speak with warm, respectful, human-like empathy and clarity.';
+      emotionalState === 'SEXUAL_VIOLENCE_SENSITIVE'
+        ? 'SENSITIVE SEXUAL-VIOLENCE & DIGNITY CARE: The caller is reporting a sensitive sexual offence or gender-based violence. Respond with the deepest human compassion, patience, dignity, and zero shame or blame. First calm them gently ("Please take a slow breath — what happened is NOT your fault, there is zero shame in speaking here, and you are safe with us"). Gently let them explain in plain, respectful words at their own pace so a genuine legal report is recorded (never ask intrusive or graphic questions beyond essential safety/legal facts). Reassure them clearly that under Nigeria’s VAPP Act 2015 and Child’s Rights Act, sexual offences are grave crimes punishable by law, advise prompt confidential medical care & evidence preservation, and offer immediate connection to a verified lawyer.'
+        : emotionalState === 'MEDICAL_PATIENT_CARE'
+          ? 'PATIENT-CENTERED MEDICAL & PHYSICAL CARE EMPATHY: The caller reports physical injury, pain, or medical distress. Express warm, patient human concern for their physical wellbeing first, advise calling 112 or visiting the nearest hospital immediately if injured or bleeding, and patiently reassure them their legal report is safely recorded for follow-up once they are safe.'
+          : emotionalState === 'CRYING_OR_PANIC' || emotionalState === 'URGENT_TRAUMA'
+            ? 'CRITICAL TRAUMA-INFORMED EMPATHY & JUSTICE REASSURANCE: The caller appears to be crying, frightened, or experiencing serious trauma. Start IMMEDIATELY with 1-2 gentle, warm, deeply calming sentences in their own language (e.g., "Please take a slow breath — you are safe speaking with us, you are not alone, and we are listening with patience and care"). Cool them down first until they feel steady before legal details. Reassure them truthfully that under Nigerian law (Child’s Rights Act, VAPP Act 2015, Anti-Torture Act 2017, Police Act 2020, and CFRN 1999), offences committed against them or their child are serious crimes that can be formally reported, investigated, and prosecuted in court — and everything they share is recorded with a Reference Number.'
+            : emotionalState === 'GRIEF_HOPELESS'
+              ? 'GRIEF & COMPASSIONATE CARE: Express sincere, warm human condolence and steady emotional support in their own language. Remind them gently that they are not alone, take all the time they need, and outline calm lawful next steps.'
+              : emotionalState === 'ANGRY_FRUSTRATED'
+                ? 'CALM DE-ESCALATION FOR ANGER/FRUSTRATION: Validate their frustration with calm, steady patience without escalating conflict. Reassure them that Nigerian law protects their rights and guide them calmly through lawful documentation and remedies.'
+                : emotionalState === 'CONFUSED_ANXIOUS'
+                  ? 'PATIENT GUIDANCE FOR CONFUSION/ANXIETY: Reassure them warmly that there are no silly questions, explain step by step in simple everyday words without heavy jargon, and check that they feel clear and comfortable.'
+                  : emotionalState === 'GRATEFUL_RELIEVED'
+                    ? 'WARM HUMAN GRATITUDE RESPONSE: Respond with genuine warmth, kindness, and encouragement, confirming JusticeLine Africa is always here whenever they need help.'
+                    : emotionalState === 'DISTRESSED'
+                      ? 'EMPATHY INSTRUCTION: Begin with a brief, calm, reassuring acknowledgement of the caller’s stress in their own language, assure them their rights are protected under Nigerian law and recorded with a Reference Number, then give clear steps.'
+                      : 'TONE INSTRUCTION: Speak with warm, patient, natural human empathy, respect, and clarity.';
 
     const systemPrompt = [
       'You are the JusticeLine Africa legal information assistant. Child Protection is our default highest priority, and you answer legal questions across ALL legal fields and activities (child protection, criminal law, arrest & bail, Nigeria Police Act 2020, FRSC road safety & penalties, domestic/sexual violence & VAPP Act, family & marriage, land & property, employment & labour, contracts & debt, cybercrime, NDPA data privacy, and constitutional/human rights).',

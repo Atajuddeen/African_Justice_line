@@ -3408,11 +3408,20 @@ export class VoiceService {
     }
 
     const emotionTone =
-      detectedEmotion === 'CRYING_OR_PANIC' || detectedEmotion === 'URGENT_TRAUMA'
-        ? 'Use an extra-gentle, deeply compassionate, slow, soothing, steady human counselor tone to calm a crying or frightened person and make them feel safe and supported. '
-        : detectedEmotion === 'DISTRESSED'
-          ? 'Use a calm, reassuring, empathetic human counselor tone. '
-          : 'Use a warm, lively, natural human conversational tone with genuine warmth and natural breathing pauses. ';
+      detectedEmotion === 'CRYING_OR_PANIC' ||
+      detectedEmotion === 'URGENT_TRAUMA' ||
+      detectedEmotion === 'SEXUAL_VIOLENCE_SENSITIVE' ||
+      detectedEmotion === 'GRIEF_HOPELESS'
+        ? 'Use an extra-gentle, deeply compassionate, patient, slow, soothing, dignified human counselor voice to calm a crying, grieving, or traumatized person and make them feel completely safe, respected, and unhurried. '
+        : detectedEmotion === 'MEDICAL_PATIENT_CARE'
+          ? 'Use a warm, calm, caring, patient-centered human voice showing genuine concern for their health and safety. '
+          : detectedEmotion === 'ANGRY_FRUSTRATED'
+            ? 'Use a calm, steady, respectful, grounding human voice that gently de-escalates anger and reassures fairness. '
+            : detectedEmotion === 'CONFUSED_ANXIOUS' || detectedEmotion === 'DISTRESSED'
+              ? 'Use a patient, clear, encouraging, reassuring human counselor voice with unhurried pacing. '
+              : detectedEmotion === 'GRATEFUL_RELIEVED'
+                ? 'Use a warm, smiling, genuinely kind and encouraging human voice. '
+                : 'Use a warm, lively, natural human conversational tone with genuine warmth, patience, and natural breathing pauses. ';
 
     const styleDirection =
       emotionTone +
