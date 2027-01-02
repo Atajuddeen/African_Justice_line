@@ -311,6 +311,45 @@ export class VoiceController {
     return this.voiceService.updateCallResolution(sessionId, req.user, body);
   }
 
+  // Feature #1: Public Citizen Case Status Tracker (Case Reference + Last 4 Digits of Phone)
+  @Public()
+  @Get('case-status')
+  lookupPublicCaseStatus(
+    @Query('ref') ref: string,
+    @Query('phoneLast4') phoneLast4: string,
+  ) {
+    return this.voiceService.lookupPublicCaseStatus(ref, phoneLast4);
+  }
+
+  // Feature #2: Lawyer Live Available / Busy Now Toggle
+  @ApiBearerAuth()
+  @Patch('lawyers/me/availability')
+  toggleMyLawyerAvailability(
+    @Req() req: { user?: any },
+    @Body() body: { isAcceptingCases: boolean; lawyerId?: string },
+  ) {
+    return this.voiceService.toggleMyLawyerAvailability(req.user, body);
+  }
+
+  // Feature #3: Child-Protection 15-Minute SLA Watchdog Alerts
+  @ApiBearerAuth()
+  @RequirePermissions(PermissionCode.CALL_MANAGE)
+  @Get('sla-alerts')
+  getChildProtectionSlaAlerts() {
+    return this.voiceService.getChildProtectionSlaAlerts();
+  }
+
+  // Feature #4: One-Click Anonymised UNICEF & Government Impact CSV Export (Zero PII)
+  @ApiBearerAuth()
+  @RequirePermissions(PermissionCode.CALL_MANAGE)
+  @Get('impact-export.csv')
+  async exportImpactCsv(@Res() res: any) {
+    const csv = await this.voiceService.exportAnonymisedImpactCsv();
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="JusticeLine_Africa_UNICEF_Impact_Report.csv"');
+    return res.send(csv);
+  }
+
   // Human-Like Native Nigerian Voice Audio Endpoints (Gemini 2.5 Flash TTS)
   // Exact 8 kHz mono 16-bit PCM .wav — ready for Voicebip Greeting Audio URL, Vonage stream, & Twilio Play
   @Public()

@@ -30,7 +30,7 @@ import {
   Building2,
   Star,
 } from 'lucide-react';
-import { apiFetch, clearSession, getSession } from '@/lib/api';
+import { API_BASE, apiFetch, clearSession, getSession } from '@/lib/api';
 import { MasterAdminSettingsPanel } from '@/components/MasterAdminSettingsPanel';
 import { ChildProtectionPanel } from '@/components/ChildProtectionPanel';
 import { GuidedIntakeWizard } from '@/components/GuidedIntakeWizard';
@@ -161,6 +161,9 @@ export default function DashboardPage() {
   const [simTranscript, setSimTranscript] = useState<Array<{ speaker: string; messageId?: string; text: string }>>([]);
   const [callRecords, setCallRecords] = useState<any[]>([]);
   const [loadingCallRecords, setLoadingCallRecords] = useState(false);
+  const [slaAlerts, setSlaAlerts] = useState<any>({ overdueCount: 0, alerts: [] });
+  const [lawyerAvailableNow, setLawyerAvailableNow] = useState(true);
+  const [togglingAvail, setTogglingAvail] = useState(false);
   const [translateForm, setTranslateForm] = useState({
     sourceLanguage: 'ha',
     targetLanguage: 'en',
@@ -234,6 +237,9 @@ export default function DashboardPage() {
       ) {
         apiFetch('/voice/sessions')
           .then((rows) => setCallRecords(Array.isArray(rows) ? rows : []))
+          .catch(() => {});
+        apiFetch('/voice/sla-alerts')
+          .then((s) => setSlaAlerts(s || { overdueCount: 0, alerts: [] }))
           .catch(() => {});
       }
     } catch (err: any) {
@@ -693,6 +699,50 @@ export default function DashboardPage() {
       await loadCallRecords();
     } catch (err: any) {
       setError(err.message);
+    }
+  }
+
+  async function handleExportImpactCsv() {
+    setError('');
+    try {
+      const sess = getSession();
+      const res = await fetch(`${API_BASE}/voice/impact-export.csv`, {
+        headers: sess?.accessToken ? { Authorization: `Bearer ${sess.accessToken}` } : {},
+      });
+      if (!res.ok) throw new Error(`Export failed (${res.status})`);
+      const csv = await res.text();
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'JusticeLine_Africa_UNICEF_Impact_Report.csv';
+      a.click();
+      URL.revokeObjectURL(url);
+      setNotice('Anonymised UNICEF & Government Impact CSV exported (Zero PII).');
+    } catch (err: any) {
+      setError(err.message || 'CSV export failed.');
+    }
+  }
+
+  async function handleToggleLawyerAvailability() {
+    setTogglingAvail(true);
+    setError('');
+    try {
+      const next = !lawyerAvailableNow;
+      await apiFetch('/voice/lawyers/me/availability', {
+        method: 'PATCH',
+        body: JSON.stringify({ isAcceptingCases: next }),
+      });
+      setLawyerAvailableNow(next);
+      setNotice(
+        next
+          ? 'You are now ONLINE and available to receive live conference calls and referrals.'
+          : 'You are now marked BUSY / OFFLINE — calls will route to other available lawyers.',
+      );
+    } catch (err: any) {
+      setError(err.message || 'Could not update availability.');
+    } finally {
+      setTogglingAvail(false);
     }
   }
 
@@ -1202,14 +1252,60 @@ export default function DashboardPage() {
                         100% live records from Neon Postgres — trace every caller by phone number, name, or reference ID, monitor emotional triage, verify post-call SMS delivery, and resolve cases.
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => loadInitial()}
-                      className="rounded-xl bg-brand-700 px-4 py-2 text-xs font-bold text-white shadow-sm hover:bg-brand-800"
-                    >
-                      Refresh Live Activity
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {roles.includes('LAWYER') && (
+                        <button
+                          type="button"
+                          disabled={togglingAvail}
+                          onClick={handleToggleLawyerAvailability}
+                          className={`rounded-xl px-3.5 py-2 text-xs font-bold text-white shadow-sm ${
+                            lawyerAvailableNow
+                              ? 'bg-emerald-700 hover:bg-emerald-800'
+                              : 'bg-slate-600 hover:bg-slate-700'
+                          }`}
+                        >
+                          {togglingAvail
+                            ? 'Updating...'
+                            : lawyerAvailableNow
+                              ? '● Lawyer Status: Available Now'
+                              : '○ Lawyer Status: Busy / Offline'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleExportImpactCsv}
+                        className="rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-900 hover:bg-emerald-100"
+                      >
+                        Export UNICEF Impact CSV
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => loadInitial()}
+                        className="rounded-xl bg-brand-700 px-4 py-2 text-xs font-bold text-white shadow-sm hover:bg-brand-800"
+                      >
+                        Refresh Live Activity
+                      </button>
+                    </div>
                   </div>
+
+                  {/* Child-Protection 15-Minute SLA Watchdog Banner */}
+                  {slaAlerts?.overdueCount > 0 && (
+                    <div className="rounded-xl border border-rose-300 bg-rose-50 p-3.5 text-xs text-rose-950">
+                      <div className="font-extrabold text-rose-900">
+                        URGENT CHILD-PROTECTION SLA WATCHDOG: {slaAlerts.overdueCount} urgent/trauma call(s) open &gt; 15 minutes without resolution!
+                      </div>
+                      <div className="mt-1 flex flex-wrap gap-2">
+                        {(slaAlerts.alerts || []).slice(0, 5).map((a: any) => (
+                          <span
+                            key={a.internalSessionId}
+                            className="rounded-full bg-rose-100 px-2.5 py-0.5 text-[11px] font-semibold text-rose-900"
+                          >
+                            {a.referenceNumber} ({a.emotionalState} · {a.minutesOpen}m open · {a.assignedLawyer})
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                   {/* Live Global Command Counters */}
                   <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">

@@ -1399,13 +1399,25 @@ export class VoiceService {
         provider: providerKey,
         internalSessionId: session.internalSessionId,
         action: 'LANGUAGE_MENU',
-        say: 'Select your language: Press 1 for English. Danna 2 don Hausa. Tẹ 3 fun Yorùbá. Pịa 4 maka Igbo. Ɓiɗɗu 5 ngam Fulfulde. Press 6 for Nigerian Pidgin.',
+        say: 'Select your language: Press 1 or say English. Press 2 or say Hausa. Press 3 or say Yorùbá. Press 4 or say Igbo. Press 5 or say Fulfulde. Press 6 or say Nigerian Pidgin.',
       };
     }
 
-    // 2. Language selection via keypad (1-6) when NOT answering the Free/Private lawyer tier prompt
-    if (!awaitingTier && DIGIT_LANGUAGE_MAP[digit] && (!speech || prevCtx.awaitingLanguageChoice)) {
-      const chosen = DIGIT_LANGUAGE_MAP[digit];
+    // 2. Language selection via EITHER keypad DTMF (1-6) OR spoken conversation ("Hausa", "two", "biyu", "Yoruba", "Igbo", "Fulfulde", "Pidgin", "English")
+    const spokenLangDigit = !awaitingTier
+      ? this.extractSpokenLanguageDigit(speech, Boolean(prevCtx.awaitingLanguageChoice) || !intakeCompleted)
+      : null;
+    const effectiveLangDigit =
+      !awaitingTier && DIGIT_LANGUAGE_MAP[digit]
+        ? digit
+        : spokenLangDigit;
+    if (
+      !awaitingTier &&
+      effectiveLangDigit &&
+      DIGIT_LANGUAGE_MAP[effectiveLangDigit] &&
+      (!speech || prevCtx.awaitingLanguageChoice || Boolean(spokenLangDigit))
+    ) {
+      const chosen = DIGIT_LANGUAGE_MAP[effectiveLangDigit];
       await this.prisma.callSession.update({
         where: { id: session.id },
         data: {
@@ -1606,10 +1618,23 @@ export class VoiceService {
         ? `JL-CONF-${matched.caseReference.replace(/[^A-Z0-9-]/gi, '')}`
         : `JL-CONF-${session.internalSessionId}`;
 
-      // ACTUALLY DIAL THE LAWYER'S REAL PHONE NUMBER NOW (works for BOTH Voicebip & Vonage!)
+      // Extract valid client phone from caller header, saved profile, or spoken digits
+      const spokenPhoneMatch = speech.match(/(?:\+?234|0)[789][01]\d{8}/);
+      const clientPhoneCandidate =
+        (caller && caller !== 'unknown' && caller.length >= 7 ? caller : null) ||
+        prevCtx.callerPhoneNumber ||
+        prevCtx.callerProfile?.phoneNumber ||
+        (spokenPhoneMatch ? spokenPhoneMatch[0] : null);
+      const validClientPhone =
+        clientPhoneCandidate && clientPhoneCandidate !== 'unknown'
+          ? normalizeAfricanPhone(String(clientPhoneCandidate))
+          : null;
+
+      // ACTUALLY CONNECT BOTH CLIENT AND LAWYER LIVE INTO THE SAME VONAGE CONFERENCE ROOM + SEND INSTANT LAWYER SMS!
       let lawyerDialed: { ok: boolean; dialedPhone?: string; callUuid?: string } = { ok: false };
+      let clientDialed: { ok: boolean; dialedPhone?: string; callUuid?: string } = { ok: false };
       if (matched?.bridgePhone && providerKey !== 'VONAGE_VOICE') {
-        lawyerDialed = await Promise.race([
+        const dialTasks: Array<Promise<any>> = [
           this.inviteLawyerIntoVonageConference(
             conferenceRoom,
             matched.sameCategoryFailoverPhones?.length ? matched.sameCategoryFailoverPhones : [matched.bridgePhone],
@@ -1618,8 +1643,35 @@ export class VoiceService {
             String(matched?.caseReference || ''),
             session.internalSessionId,
           ),
-          new Promise<{ ok: boolean }>((resolve) => setTimeout(() => resolve({ ok: false }), 3500)),
+        ];
+        if (validClientPhone && validClientPhone !== normalizeAfricanPhone(matched.bridgePhone)) {
+          dialTasks.push(
+            this.inviteLawyerIntoVonageConference(
+              conferenceRoom,
+              [validClientPhone],
+              0,
+              `JusticeLine Africa live conference bridge. Connecting you directly with your verified ${tierLabel}, ${lawyerName}, now.`,
+              String(matched?.caseReference || ''),
+              session.internalSessionId,
+            ),
+          );
+        }
+        const results = await Promise.race([
+          Promise.all(dialTasks),
+          new Promise<any[]>((resolve) => setTimeout(() => resolve([{ ok: false }, { ok: false }]), 4000)),
         ]);
+        lawyerDialed = results[0] || { ok: false };
+        clientDialed = results[1] || { ok: false };
+
+        // Also send an instant SMS alert to the matched verified lawyer with the client's phone & Case ID
+        void this.sendLawyerAssignmentSms({
+          lawyerPhone: matched.bridgePhone,
+          lawyerName,
+          caseReference: matched?.caseReference || session.internalSessionId,
+          clientPhone: validClientPhone || 'Protected',
+          clientName: prevCtx.callerProfile?.fullName || matched?.callerIdCode || 'Complainer',
+          summary: effectiveSummary.slice(0, 120),
+        });
       }
 
       // Persist assigned lawyer & conference room into the permanent Call Record
@@ -1657,6 +1709,7 @@ export class VoiceService {
         conferenceRoom,
         action: matched?.bridgePhone ? 'BRIDGE_CALL' : 'SAY',
         lawyerDialed,
+        clientDialed,
         transfer: matched?.bridgePhone
           ? {
               type: 'conference',
@@ -1883,7 +1936,7 @@ export class VoiceService {
       type: ['dtmf', 'speech'],
       eventUrl: [webhookUrl],
       eventMethod: 'POST',
-      dtmf: { maxDigits: 1, timeOut: 6 },
+      dtmf: { maxDigits: 1, timeOut: 8, submitOnHash: false },
       speech: {
         language: lang === 'fr' ? 'fr-FR' : 'en-NG',
         endOnSilence: 2,
@@ -2882,6 +2935,228 @@ export class VoiceService {
         },
       };
     });
+  }
+
+  /**
+   * Detects spoken language choice ("Hausa", "two", "biyu", "Yoruba", "Igbo", "Fulfulde", "Pidgin", "English")
+   * so language selection works seamlessly in conversation even when phone keypad DTMF is not used.
+   */
+  private extractSpokenLanguageDigit(speech: string, isExpectingChoice: boolean): string | null {
+    const s = String(speech || '').trim().toLowerCase();
+    if (!s) return null;
+    if (/^(1|one|english|speak english|in english|switch to english|daya)$/.test(s)) return '1';
+    if (/^(2|two|hausa|speak hausa|in hausa|switch to hausa|magana da hausa|da hausa|biyu)$/.test(s)) return '2';
+    if (/^(3|three|yoruba|yorùbá|speak yoruba|in yoruba|switch to yoruba|uku)$/.test(s)) return '3';
+    if (/^(4|four|igbo|speak igbo|in igbo|switch to igbo|hudu)$/.test(s)) return '4';
+    if (/^(5|five|fulfulde|fulani|speak fulfulde|speak fulani|in fulfulde|biyar)$/.test(s)) return '5';
+    if (/^(6|six|pidgin|nigerian pidgin|speak pidgin|in pidgin|shida)$/.test(s)) return '6';
+    if (isExpectingChoice && s.length <= 40) {
+      if (/\bhausa\b/.test(s)) return '2';
+      if (/\byor[uù]b[aá]\b/.test(s)) return '3';
+      if (/\bigbo\b/.test(s)) return '4';
+      if (/\b(fulfulde|fulani)\b/.test(s)) return '5';
+      if (/\bpidgin\b/.test(s)) return '6';
+      if (/\benglish\b/.test(s)) return '1';
+    }
+    return null;
+  }
+
+  /**
+   * Sends an instant SMS alert to a verified lawyer the moment a case is assigned to them.
+   */
+  private async sendLawyerAssignmentSms(params: {
+    lawyerPhone: string;
+    lawyerName: string;
+    caseReference: string;
+    clientPhone: string;
+    clientName: string;
+    summary: string;
+  }) {
+    try {
+      const vg = await this.settings.getDecryptedProviderConfig('VONAGE_VOICE');
+      if (!vg?.apiKey || !vg?.apiSecret) return;
+      const toDigits = normalizeAfricanPhone(params.lawyerPhone).replace(/^\+/, '');
+      const text = `JusticeLine Urgent Referral (${params.caseReference}): Client ${params.clientName} (${params.clientPhone}). Issue: ${params.summary}. Please answer the conference call or call back.`;
+      await fetch('https://rest.nexmo.com/sms/json', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          api_key: String(vg.apiKey).trim(),
+          api_secret: String(vg.apiSecret).trim(),
+          from: 'JusticeLine',
+          to: toDigits,
+          text,
+        }),
+      });
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  /**
+   * Feature #1: Public Citizen Case Status Tracker (No-Login Lookup by Case Reference + Last 4 Digits of Phone).
+   * Privacy-safe: returns status, assigned lawyer name, action taken, and safe next steps — ZERO private transcripts.
+   */
+  async lookupPublicCaseStatus(reference: string, phoneLast4: string) {
+    const cleanRef = String(reference || '').trim().toUpperCase();
+    const cleanLast4 = String(phoneLast4 || '').replace(/\D/g, '').slice(-4);
+    if (!cleanRef || cleanLast4.length !== 4) {
+      throw new BadRequestException('Please enter both your Case Reference ID and the last 4 digits of your phone number.');
+    }
+
+    const sessions = await this.prisma.callSession.findMany({
+      orderBy: { startedAt: 'desc' },
+      take: 200,
+    });
+    const match = sessions.find((s) => {
+      const ctx = (s.contextSnapshot && typeof s.contextSnapshot === 'object' ? s.contextSnapshot : {}) as Record<string, any>;
+      const refCandidates = [s.internalSessionId, ctx.referenceNumber, ctx.caseReference]
+        .filter(Boolean)
+        .map((v) => String(v).toUpperCase());
+      if (!refCandidates.includes(cleanRef)) return false;
+      const phone = String(ctx.callerPhoneNumber || ctx.callerProfile?.phoneNumber || '').replace(/\D/g, '');
+      return phone.endsWith(cleanLast4);
+    });
+
+    if (!match) {
+      throw new NotFoundException('No matching case found for that Reference ID and phone last 4 digits.');
+    }
+
+    const ctx = (match.contextSnapshot as Record<string, any>) || {};
+    return {
+      found: true,
+      referenceNumber: ctx.referenceNumber || ctx.caseReference || match.internalSessionId,
+      status: ctx.resolutionStatus || (match.status === 'COMPLETED' ? 'RESOLVED' : 'IN_PROGRESS'),
+      actionTaken: ctx.actionTaken || 'LOGGED_AND_REVIEWING',
+      preferredLanguage: match.preferredLanguage,
+      assignedLawyer: ctx.assignedLawyer
+        ? {
+            fullLegalName: ctx.assignedLawyer.fullLegalName,
+            tier: ctx.assignedLawyer.tier,
+            area: ctx.assignedLawyer.area,
+          }
+        : null,
+      resolutionNotes: ctx.resolutionNotes || null,
+      lastUpdatedAt: match.endedAt || match.startedAt,
+      helplineNumber: '+234 201 350 2001',
+    };
+  }
+
+  /**
+   * Feature #2: Lawyer Live "Available / Busy Now" Toggle (updates Neon Postgres immediately).
+   */
+  async toggleMyLawyerAvailability(
+    actor: { userId?: string; roles?: string[] } | undefined,
+    dto: { isAcceptingCases: boolean; lawyerId?: string },
+  ) {
+    const isAdmin = (actor?.roles || []).includes('GLOBAL_SUPER_ADMIN');
+    const lawyer = dto.lawyerId && isAdmin
+      ? await this.prisma.lawyer.findUnique({ where: { id: dto.lawyerId } })
+      : await this.prisma.lawyer.findFirst({ where: { userId: actor?.userId } });
+    if (!lawyer) throw new NotFoundException('Verified lawyer profile not found for this account.');
+
+    await this.prisma.lawyerAvailability.updateMany({
+      where: { lawyerId: lawyer.id },
+      data: { isAcceptingCases: Boolean(dto.isAcceptingCases) },
+    });
+
+    await this.prisma.auditLog.create({
+      data: {
+        actorId: actor?.userId || null,
+        action: 'LAWYER_AVAILABILITY_TOGGLED',
+        resourceType: 'LAWYER',
+        resourceId: lawyer.id,
+        metadata: { fullLegalName: lawyer.fullLegalName, isAcceptingCases: Boolean(dto.isAcceptingCases) },
+      },
+    });
+
+    return {
+      ok: true,
+      lawyerId: lawyer.id,
+      fullLegalName: lawyer.fullLegalName,
+      isAcceptingCases: Boolean(dto.isAcceptingCases),
+    };
+  }
+
+  /**
+   * Feature #3: Child-Protection 15-Minute SLA Watchdog.
+   * Returns any urgent/trauma or child-protection call open > 15 minutes without resolution.
+   */
+  async getChildProtectionSlaAlerts() {
+    const cutoff = new Date(Date.now() - 15 * 60 * 1000);
+    const sessions = await this.prisma.callSession.findMany({
+      where: { startedAt: { lt: cutoff } },
+      orderBy: { startedAt: 'desc' },
+      take: 100,
+    });
+    const alerts = sessions
+      .map((s) => {
+        const ctx = (s.contextSnapshot && typeof s.contextSnapshot === 'object' ? s.contextSnapshot : {}) as Record<string, any>;
+        const status = String(ctx.resolutionStatus || 'OPEN');
+        const emo = String(ctx.emotionalState || 'CALM');
+        const summary = String(ctx.callSummary || '');
+        const isUrgent =
+          ['URGENT_TRAUMA', 'CRYING_OR_PANIC'].includes(emo) ||
+          /\b(child|yaro|yara|rape|fyade|fyaɗe|abuse|abused|omo|nwa|ɓiɗɗo)\b/i.test(summary);
+        if (!isUrgent || ['RESOLVED', 'CLOSED'].includes(status)) return null;
+        const minutesOpen = Math.floor((Date.now() - new Date(s.startedAt).getTime()) / 60000);
+        return {
+          internalSessionId: s.internalSessionId,
+          referenceNumber: ctx.referenceNumber || ctx.caseReference || s.internalSessionId,
+          emotionalState: emo,
+          status,
+          minutesOpen,
+          preferredLanguage: s.preferredLanguage,
+          assignedLawyer: ctx.assignedLawyer?.fullLegalName || 'Unassigned',
+          startedAt: s.startedAt,
+        };
+      })
+      .filter(Boolean);
+
+    return {
+      slaThresholdMinutes: 15,
+      overdueCount: alerts.length,
+      alerts,
+    };
+  }
+
+  /**
+   * Feature #4: One-Click Anonymised UNICEF & Government Impact Report Export (Zero PII CSV).
+   */
+  async exportAnonymisedImpactCsv(): Promise<string> {
+    const sessions = await this.prisma.callSession.findMany({
+      orderBy: { startedAt: 'desc' },
+      take: 500,
+    });
+    const header = [
+      'Reference_ID',
+      'Date_UTC',
+      'Provider',
+      'Language',
+      'State',
+      'Emotional_State',
+      'Action_Taken',
+      'Lawyer_Assigned',
+      'Post_Call_SMS_Sent',
+      'Resolution_Status',
+    ].join(',');
+    const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const rows = sessions.map((s) => {
+      const ctx = (s.contextSnapshot && typeof s.contextSnapshot === 'object' ? s.contextSnapshot : {}) as Record<string, any>;
+      return [
+        esc(ctx.referenceNumber || ctx.caseReference || s.internalSessionId),
+        esc(new Date(s.startedAt).toISOString()),
+        esc(ctx.activeProvider || 'VOICE'),
+        esc(s.preferredLanguage),
+        esc(ctx.callerProfile?.state || 'Nigeria'),
+        esc(ctx.emotionalState || 'CALM'),
+        esc(ctx.actionTaken || 'LOGGED'),
+        esc(ctx.assignedLawyer?.tier || 'NONE'),
+        esc(ctx.postCallSms?.sent ? 'YES' : 'NO'),
+        esc(ctx.resolutionStatus || 'OPEN'),
+      ].join(',');
+    });
+    return [header, ...rows].join('\n');
   }
 
   /**
