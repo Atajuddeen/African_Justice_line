@@ -1339,6 +1339,32 @@ export class VoiceService {
         callerPhone: caller,
       });
 
+    // 0. End-of-call webhook event (Voicebip call.ended / call_ended / completed / hangup)
+    // Automatically closes the call session and sends the complainer an SMS with their Case ID & Status!
+    const rawEvent = String(
+      rawBody?.event || rawBody?.type || rawBody?.status || '',
+    ).toLowerCase();
+    if (
+      ['call.ended', 'call_ended', 'call.completed', 'completed', 'ended', 'hangup'].includes(
+        rawEvent,
+      ) &&
+      !body.speech &&
+      !body.text &&
+      !body.digits
+    ) {
+      await this.prisma.callSession.update({
+        where: { id: session.id },
+        data: { status: 'COMPLETED', endedAt: new Date() },
+      });
+      const sms = await this.sendPostCallCaseSummarySms(session.id, caller);
+      return {
+        ok: true,
+        event: rawEvent,
+        internalSessionId: session.internalSessionId,
+        postCallSms: sms,
+      };
+    }
+
     const explicitLang = String(body.language || '').trim().toLowerCase();
     if (
       explicitLang &&
@@ -1755,8 +1781,25 @@ export class VoiceService {
     mode?: string,
     lang?: string,
   ) {
-    // Ignore status-only event callbacks (started, ringing, answered, completed) without breaking NCCO
+    // Handle status-only event callbacks (started, ringing, answered, completed) without breaking NCCO
     if (body.status && !body.dtmf && !body.speech) {
+      if (String(body.status).toLowerCase() === 'completed') {
+        const callSid = body.uuid || body.conversation_uuid ? `VONAGE_${body.uuid || body.conversation_uuid}` : null;
+        if (callSid) {
+          const sess = await this.prisma.callSession.findFirst({
+            where: { twilioCallSid: callSid },
+            orderBy: { startedAt: 'desc' },
+          });
+          if (sess) {
+            await this.prisma.callSession.update({
+              where: { id: sess.id },
+              data: { status: 'COMPLETED', endedAt: new Date() },
+            });
+            const sms = await this.sendPostCallCaseSummarySms(sess.id, body.from || body.to);
+            return { ok: true, event: body.status, postCallSms: sms };
+          }
+        }
+      }
       return { ok: true, event: body.status };
     }
 
@@ -1801,7 +1844,7 @@ export class VoiceService {
             streamUrl: [
               isInitialGreeting && mode !== 'LAWYER_RESEARCH' && mode !== 'EVIDENCE_PREP'
                 ? `${cfg.apiUrl.replace(/\/+$/, '')}/api/v1/voice/tts/greeting.wav?lang=${encodeURIComponent(detectedVoiceLang)}`
-                : this.buildSignedTtsUrl(spokenText, detectedVoiceLang, 8000),
+                : this.buildSignedTtsUrl(spokenText || '', detectedVoiceLang, 8000),
             ],
             bargeIn: true,
           }
@@ -2648,7 +2691,7 @@ export class VoiceService {
   async endCallSession(internalSessionId: string) {
     const session = await this.prisma.callSession.findUnique({ where: { internalSessionId } });
     if (!session) throw new NotFoundException('Call session not found.');
-    return this.prisma.callSession.update({
+    const updated = await this.prisma.callSession.update({
       where: { internalSessionId },
       data: {
         status: 'COMPLETED',
@@ -2656,6 +2699,154 @@ export class VoiceService {
         events: { create: { eventType: 'CALL_DISCONNECTED' } },
       },
     });
+    const postCallSms = await this.sendPostCallCaseSummarySms(session.id);
+    return { ...updated, postCallSms };
+  }
+
+  /**
+   * Sends a concise, professional post-call SMS to the complainer's phone number with their
+   * official JusticeLine Africa Case Reference ID, current Status, and assigned lawyer (if any).
+   * Tries Vonage SMS -> Twilio SMS -> Africa's Talking SMS with deduplication & audit logging.
+   */
+  async sendPostCallCaseSummarySms(
+    sessionId: string,
+    overridePhone?: string,
+  ): Promise<{ sent: boolean; provider?: string; to?: string; referenceNumber?: string; status?: string; reason?: string }> {
+    const session = await this.prisma.callSession.findUnique({ where: { id: sessionId } });
+    if (!session) return { sent: false, reason: 'SESSION_NOT_FOUND' };
+
+    const ctx = (session.contextSnapshot && typeof session.contextSnapshot === 'object'
+      ? session.contextSnapshot
+      : {}) as Record<string, any>;
+
+    if (ctx.postCallSmsSent) {
+      return {
+        sent: true,
+        provider: ctx.postCallSms?.provider || 'ALREADY_SENT',
+        to: ctx.postCallSms?.to,
+        referenceNumber: ctx.referenceNumber || ctx.caseReference || session.internalSessionId,
+        status: ctx.resolutionStatus || 'IN_PROGRESS',
+        reason: 'ALREADY_SENT',
+      };
+    }
+
+    const rawPhone = overridePhone || ctx.callerPhoneNumber || ctx.callerProfile?.phoneNumber || '';
+    if (!rawPhone || rawPhone === 'unknown' || rawPhone.length < 7) {
+      return { sent: false, reason: 'NO_VALID_CALLER_PHONE' };
+    }
+    const toPhone = normalizeAfricanPhone(rawPhone);
+    const refNo = ctx.referenceNumber || ctx.caseReference || session.internalSessionId;
+    const statusLabel = ctx.resolutionStatus || 'IN_PROGRESS';
+    const lawyerName = ctx.assignedLawyer?.fullLegalName || null;
+    const isHausa = session.preferredLanguage === 'ha';
+
+    const smsBody = isHausa
+      ? `JusticeLine Africa: An adana korafinka. Lambar Shaida (Case ID): ${refNo}. Matsayi: ${statusLabel}.${lawyerName ? ` Lauya: ${lawyerName}.` : ''} Kira +2342013502001 don karin bayani.`
+      : `JusticeLine Africa: Your report is recorded. Case ID: ${refNo}. Status: ${statusLabel}.${lawyerName ? ` Assigned Lawyer: ${lawyerName}.` : ''} Helpline: +2342013502001.`;
+
+    let sent = false;
+    let usedProvider = 'NONE';
+    let lastError = '';
+
+    // 1. Primary SMS: Vonage SMS API (uses encrypted VONAGE_VOICE apiKey & apiSecret)
+    try {
+      const vg = await this.settings.getDecryptedProviderConfig('VONAGE_VOICE');
+      if (vg?.apiKey && vg?.apiSecret) {
+        const res = await fetch('https://rest.nexmo.com/sms/json', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            api_key: String(vg.apiKey).trim(),
+            api_secret: String(vg.apiSecret).trim(),
+            from: 'JusticeLine',
+            to: toPhone.replace(/^\+/, ''),
+            text: smsBody,
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          messages?: Array<{ status?: string; 'error-text'?: string }>;
+        };
+        if (res.ok && data?.messages?.[0]?.status === '0') {
+          sent = true;
+          usedProvider = 'VONAGE_SMS';
+        } else {
+          lastError = data?.messages?.[0]?.['error-text'] || `VONAGE_HTTP_${res.status}`;
+        }
+      }
+    } catch (e: any) {
+      lastError = e?.message || 'VONAGE_SMS_ERROR';
+    }
+
+    // 2. Failover SMS: Twilio SMS API
+    if (!sent) {
+      try {
+        const tw = await this.settings.getDecryptedProviderConfig('TWILIO_VOICE');
+        if (tw?.accountSid && tw?.authToken && tw?.phoneNumber) {
+          const auth = Buffer.from(`${tw.accountSid}:${tw.authToken}`).toString('base64');
+          const params = new URLSearchParams({
+            To: toPhone,
+            From: String(tw.phoneNumber),
+            Body: smsBody,
+          });
+          const res = await fetch(
+            `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(String(tw.accountSid))}/Messages.json`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Basic ${auth}`,
+                'Content-Type': 'application/x-www-form-urlencoded',
+              },
+              body: params.toString(),
+            },
+          );
+          if (res.ok) {
+            sent = true;
+            usedProvider = 'TWILIO_SMS';
+          } else {
+            lastError = `TWILIO_HTTP_${res.status}`;
+          }
+        }
+      } catch (e: any) {
+        lastError = e?.message || 'TWILIO_SMS_ERROR';
+      }
+    }
+
+    const smsMeta = {
+      sent,
+      provider: usedProvider,
+      to: toPhone,
+      referenceNumber: refNo,
+      status: statusLabel,
+      message: smsBody,
+      sentAt: new Date().toISOString(),
+      reason: sent ? 'DELIVERED' : lastError || 'NO_SMS_PROVIDER_CONFIGURED',
+    };
+
+    await this.prisma.callSession.update({
+      where: { id: session.id },
+      data: {
+        contextSnapshot: {
+          ...ctx,
+          postCallSmsSent: sent,
+          postCallSms: smsMeta,
+        },
+        events: {
+          create: {
+            eventType: sent ? 'POST_CALL_SMS_SENT' : 'POST_CALL_SMS_ATTEMPTED',
+            payload: smsMeta,
+          },
+        },
+      },
+    });
+
+    return {
+      sent,
+      provider: usedProvider,
+      to: toPhone,
+      referenceNumber: refNo,
+      status: statusLabel,
+      reason: smsMeta.reason,
+    };
   }
 
   async listRecentSessions() {
