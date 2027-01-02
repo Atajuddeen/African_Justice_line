@@ -2853,7 +2853,7 @@ export class VoiceService {
     const sessions = await this.prisma.callSession.findMany({
       include: { events: { orderBy: { createdAt: 'desc' }, take: 5 } },
       orderBy: { startedAt: 'desc' },
-      take: 30,
+      take: 40,
     });
     return sessions.map((s) => {
       const ctx = (s.contextSnapshot && typeof s.contextSnapshot === 'object'
@@ -2864,16 +2864,20 @@ export class VoiceService {
         summaryRecord: {
           referenceNumber: ctx.referenceNumber || ctx.caseReference || s.internalSessionId,
           internalSessionId: s.internalSessionId,
+          activeProvider: ctx.activeProvider || (s.isSimulated ? 'LOCAL_SIMULATOR' : 'VOICE'),
           callerIdCode: ctx.callerIdCode || null,
-          callerPhoneNumber: ctx.callerPhoneNumber || s.callerPhoneHash || null,
+          callerPhoneNumber: ctx.callerPhoneNumber || ctx.callerProfile?.phoneNumber || s.callerPhoneHash || null,
+          callerProfile: ctx.callerProfile || null,
           preferredLanguage: s.preferredLanguage,
           emotionalState: ctx.emotionalState || 'CALM',
           callSummary: ctx.callSummary || (Array.isArray(ctx.turns) && ctx.turns.length > 0 ? String(ctx.turns[0]?.text || '').slice(0, 180) : 'Call logged'),
           actionTaken: ctx.actionTaken || (s.status === 'COMPLETED' ? 'CALL_COMPLETED' : 'IN_PROGRESS'),
           resolutionStatus: ctx.resolutionStatus || (s.status === 'COMPLETED' ? 'RESOLVED' : 'OPEN'),
           assignedLawyer: ctx.assignedLawyer || null,
+          postCallSms: ctx.postCallSms || null,
           resolutionNotes: ctx.resolutionNotes || null,
           resolvedAt: ctx.resolvedAt || null,
+          startedAt: s.startedAt,
           totalTurns: Array.isArray(ctx.turns) ? ctx.turns.length : 0,
         },
       };

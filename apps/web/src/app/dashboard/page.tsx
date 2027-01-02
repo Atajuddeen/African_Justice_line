@@ -228,6 +228,14 @@ export default function DashboardPage() {
       apiFetch('/dashboards/legal-ops').then(setLegalOps).catch(() => {});
       apiFetch('/lawyers/referrals/mine').then(setReferrals).catch(() => {});
       apiFetch('/dashboards/audit-logs').then(setAuditLogs).catch(() => {});
+      if (
+        profile.roles.includes('GLOBAL_SUPER_ADMIN') ||
+        (profile.permissions || []).includes('CALL_MANAGE')
+      ) {
+        apiFetch('/voice/sessions')
+          .then((rows) => setCallRecords(Array.isArray(rows) ? rows : []))
+          .catch(() => {});
+      }
     } catch (err: any) {
       setError(err.message || 'Failed to load workspace.');
     }
@@ -1177,6 +1185,205 @@ export default function DashboardPage() {
                     </button>
                   ))}
               </div>
+
+              {/* Global Super Admin Live Command Monitor (Calls, Complainer Profiles, Lawyer Connections, Post-Call SMS & Audit Feed) */}
+              {isMasterAdmin && (
+                <div className="space-y-4 rounded-2xl border border-brand-200 bg-white p-6 shadow-sm">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[10px] font-bold text-emerald-800 ring-1 ring-emerald-200">
+                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-600 animate-pulse" />
+                        GLOBAL SUPER ADMIN LIVE COMMAND CENTER
+                      </span>
+                      <h3 className="mt-1.5 text-base font-extrabold text-slate-900">
+                        Real-Time Calls, Complainer Files, Lawyer Bridges, Post-Call SMS &amp; System Activity
+                      </h3>
+                      <p className="text-xs text-slate-600">
+                        100% live records from Neon Postgres — trace every caller by phone number, name, or reference ID, monitor emotional triage, verify post-call SMS delivery, and resolve cases.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => loadInitial()}
+                      className="rounded-xl bg-brand-700 px-4 py-2 text-xs font-bold text-white shadow-sm hover:bg-brand-800"
+                    >
+                      Refresh Live Activity
+                    </button>
+                  </div>
+
+                  {/* Live Global Command Counters */}
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                      <div className="text-[11px] font-semibold text-slate-500">Live Calls Recorded</div>
+                      <div className="mt-1 text-xl font-extrabold text-slate-900">{callRecords.length}</div>
+                    </div>
+                    <div className="rounded-xl border border-rose-200 bg-rose-50 p-3">
+                      <div className="text-[11px] font-semibold text-rose-700">Crying / Trauma Alerts</div>
+                      <div className="mt-1 text-xl font-extrabold text-rose-900">
+                        {
+                          callRecords.filter((r: any) =>
+                            ['CRYING_OR_PANIC', 'URGENT_TRAUMA'].includes(r.summaryRecord?.emotionalState),
+                          ).length
+                        }
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-indigo-200 bg-indigo-50 p-3">
+                      <div className="text-[11px] font-semibold text-indigo-700">Lawyer Bridges / Escalations</div>
+                      <div className="mt-1 text-xl font-extrabold text-indigo-900">
+                        {callRecords.filter((r: any) => Boolean(r.summaryRecord?.assignedLawyer)).length}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3">
+                      <div className="text-[11px] font-semibold text-emerald-700">Post-Call SMS Delivered</div>
+                      <div className="mt-1 text-xl font-extrabold text-emerald-900">
+                        {callRecords.filter((r: any) => Boolean(r.summaryRecord?.postCallSms?.sent)).length}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-amber-200 bg-amber-50 p-3">
+                      <div className="text-[11px] font-semibold text-amber-800">Audit Events Logged</div>
+                      <div className="mt-1 text-xl font-extrabold text-amber-950">{auditLogs.length}</div>
+                    </div>
+                  </div>
+
+                  {/* Live Calls + Live Audit Split View */}
+                  <div className="grid gap-4 lg:grid-cols-3">
+                    <div className="space-y-2.5 lg:col-span-2">
+                      <div className="flex items-center justify-between">
+                        <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-700">
+                          Recent Live Calls &amp; Complainer Files ({callRecords.length})
+                        </h4>
+                        <button
+                          type="button"
+                          onClick={() => setNav('voice')}
+                          className="text-xs font-bold text-brand-700 hover:underline"
+                        >
+                          Open Voice &amp; Conference Bridge →
+                        </button>
+                      </div>
+                      <div className="max-h-96 space-y-2.5 overflow-y-auto pr-1">
+                        {callRecords.length === 0 ? (
+                          <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-4 text-xs text-slate-500">
+                            No recorded calls yet. Incoming calls on +234 201 350 2001 or Vonage appear here automatically.
+                          </div>
+                        ) : (
+                          callRecords.slice(0, 12).map((rec: any) => {
+                            const sr = rec.summaryRecord || {};
+                            const prof = sr.callerProfile || {};
+                            const emo = sr.emotionalState || 'CALM';
+                            const resStatus = sr.resolutionStatus || 'OPEN';
+                            return (
+                              <div
+                                key={rec.id}
+                                className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="font-extrabold text-slate-900">
+                                      {sr.referenceNumber || rec.internalSessionId}
+                                    </span>
+                                    {prof.fullName && (
+                                      <span className="rounded-full bg-brand-100 px-2 py-0.5 text-[10px] font-bold text-brand-900">
+                                        {prof.fullName}
+                                        {prof.state ? ` (${prof.state})` : ''}
+                                      </span>
+                                    )}
+                                    <span className="rounded-full bg-slate-200 px-2 py-0.5 text-[10px] font-semibold text-slate-800">
+                                      {sr.callerPhoneNumber || 'Protected'}
+                                    </span>
+                                    <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[10px] font-semibold text-indigo-800">
+                                      {String(sr.preferredLanguage || 'en').toUpperCase()}
+                                    </span>
+                                    <span
+                                      className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                                        emo === 'URGENT_TRAUMA' || emo === 'CRYING_OR_PANIC'
+                                          ? 'bg-rose-100 text-rose-800'
+                                          : emo === 'DISTRESSED'
+                                            ? 'bg-amber-100 text-amber-800'
+                                            : 'bg-emerald-100 text-emerald-800'
+                                      }`}
+                                    >
+                                      {emo}
+                                    </span>
+                                    {sr.postCallSms?.sent && (
+                                      <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                                        SMS Sent ({sr.postCallSms.provider})
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="flex items-center gap-1.5">
+                                    <span
+                                      className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                                        resStatus === 'RESOLVED' || resStatus === 'CLOSED'
+                                          ? 'bg-emerald-700 text-white'
+                                          : 'bg-amber-600 text-white'
+                                      }`}
+                                    >
+                                      {resStatus}
+                                    </span>
+                                    {resStatus !== 'RESOLVED' && resStatus !== 'CLOSED' && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleMarkCallResolved(rec.internalSessionId)}
+                                        className="rounded-lg bg-emerald-700 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-emerald-800"
+                                      >
+                                        Resolve
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDownloadCallRecord(rec.internalSessionId)}
+                                      className="rounded-lg bg-slate-900 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-slate-800"
+                                    >
+                                      JSON
+                                    </button>
+                                  </div>
+                                </div>
+                                {sr.assignedLawyer?.fullLegalName && (
+                                  <p className="mt-1.5 text-[11px] font-semibold text-indigo-900">
+                                    Assigned Lawyer: {sr.assignedLawyer.fullLegalName} ({sr.assignedLawyer.tier}) · Room:{' '}
+                                    <code>{sr.assignedLawyer.conferenceRoom}</code>
+                                  </p>
+                                )}
+                                <p className="mt-1 text-[11px] text-slate-700">
+                                  <strong>Action:</strong> {sr.actionTaken || 'LOGGED'} ·{' '}
+                                  <strong>Summary:</strong> {sr.callSummary || 'Recorded'}
+                                </p>
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="space-y-2.5">
+                      <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-700">
+                        Live System Audit Trail ({auditLogs.length})
+                      </h4>
+                      <div className="max-h-96 space-y-1.5 overflow-y-auto pr-1 text-[11px]">
+                        {auditLogs.slice(0, 20).map((log: any) => (
+                          <div key={log.id} className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2">
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="font-bold text-slate-900">{log.action}</span>
+                              <span
+                                className={
+                                  log.outcome === 'DENIED'
+                                    ? 'font-bold text-red-700'
+                                    : 'font-semibold text-emerald-700'
+                                }
+                              >
+                                {log.outcome || 'OK'}
+                              </span>
+                            </div>
+                            <div className="mt-0.5 text-[10px] text-slate-500">
+                              {log.resourceType} · {log.createdAt ? new Date(log.createdAt).toLocaleString() : ''}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
