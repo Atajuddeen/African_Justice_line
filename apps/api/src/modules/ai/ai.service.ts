@@ -289,47 +289,54 @@ export class AiOrchestrationService {
   private roundRobinCursor = 0;
 
   /**
-   * Detects Hausa, Yoruba, Igbo, Pidgin, or French from explicit language setting OR message text
-   * so non-English speakers are automatically routed to the strongest African-language AI models.
+   * Detects Hausa, Yoruba, Igbo, Fulfulde, Pidgin, or French using WHOLE-WORD boundaries
+   * (never raw substring `.includes()`, which falsely matched "Zainab"/"criminal" as Hausa "ina"
+   * or "tomorrow" as Yoruba "omo" or "unwanted" as Igbo "nwa"!).
    */
   private detectLanguage(requestedLang?: string, text = ''): string {
     const req = (requestedLang || '').trim().toLowerCase();
     if (req && req !== 'en' && req !== 'english') return req;
 
     const lower = text.toLowerCase();
+    const hasWord = (words: string[]) =>
+      words.some((w) => {
+        const escaped = w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(`(?:^|[\\s.,!?;:'"()\\-])${escaped}(?:$|[\\s.,!?;:'"()\\-])`, 'i').test(lower);
+      });
+
     const fulaniSignals = [
       'jam waali', 'no mbadda', 'fulfulde', 'fulani', 'pullo', 'ɓiɗɗo', 'biddo', 'ballal',
       'laawol', 'mi yiɗi', 'mi yidi', 'miɗo', 'mido', 'hakke', 'suudu', 'sukaaɓe', 'sukaabe',
       'innde am', 'diiwal', 'waylu demngal',
     ];
-    if (fulaniSignals.some((w) => lower.includes(w))) return 'ff';
+    if (hasWord(fulaniSignals)) return 'ff';
 
     const hausaSignals = [
       'sannu', 'yaya', 'ina', 'dan sanda', 'ɗan sanda', 'yaro', 'yara', 'fyade', 'fyaɗe', 'kotu', 'lauya',
       'hakki', 'hakkina', 'taimako', 'mota', 'zalunci', 'kama ni', 'bashi', 'gida',
-      'magana', 'shari', 'doka', 'dokar', 'aure', 'mace', 'iyali', 'hausa', 'canja harshe',
+      'magana', 'shari\'a', 'doka', 'dokar', 'aure', 'iyali', 'hausa', 'canja harshe', 'sunana', 'daga',
     ];
-    if (hausaSignals.some((w) => lower.includes(w))) return 'ha';
+    if (hasWord(hausaSignals)) return 'ha';
 
     const yorubaSignals = [
       'bawo', 'báwo', 'olopa', 'ọlọpa', 'omo', 'ọmọ', 'ifinipabanilopo', 'ile ejo',
-      'agbejoro', 'iranlowo', 'yoruba', 'yorùbá', 'ẹ jọwọ', 'e jowo', 'eto mi',
+      'agbejoro', 'iranlowo', 'yoruba', 'yorùbá', 'ẹ jọwọ', 'e jowo', 'eto mi', 'oruko mi',
     ];
-    if (yorubaSignals.some((w) => lower.includes(w))) return 'yo';
+    if (hasWord(yorubaSignals)) return 'yo';
 
     const igboSignals = [
       'ndewo', 'ndị uwe ojii', 'ndi uwe ojii', 'nwa', 'ikpe', 'onye ọka iwu',
-      'enyemaka', 'igbo', 'biko', 'ikike m', 'ụmụaka', 'umuaka',
+      'enyemaka', 'igbo', 'biko', 'ikike m', 'ụmụaka', 'umuaka', 'aha m',
     ];
-    if (igboSignals.some((w) => lower.includes(w))) return 'ig';
+    if (hasWord(igboSignals)) return 'ig';
 
     const pidginSignals = [
-      'abeg', 'wetin', 'pikin', 'wahala', 'na my right', 'police dey', 'dem arrest', 'pidgin', 'how far',
+      'abeg', 'wetin', 'pikin', 'wahala', 'na my right', 'police dey', 'dem arrest', 'pidgin', 'how far', 'my name na',
     ];
-    if (pidginSignals.some((w) => lower.includes(w))) return 'pcm';
+    if (hasWord(pidginSignals)) return 'pcm';
 
-    const frenchSignals = ['bonjour', 'avocat', 'enfant', 'droits', 'aide', 'tribunal', 'français'];
-    if (frenchSignals.some((w) => lower.includes(w))) return 'fr';
+    const frenchSignals = ['bonjour', 'avocat', 'enfant', 'droits', 'tribunal', 'français', 'je m appelle', 'je m\'appelle'];
+    if (hasWord(frenchSignals)) return 'fr';
 
     return req || 'en';
   }

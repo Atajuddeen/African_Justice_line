@@ -1856,12 +1856,17 @@ export class VoiceService {
       return { ok: true, event: body.status };
     }
 
-    const extractedDtmf =
-      typeof body.dtmf === 'string' ? body.dtmf : body.dtmf?.digits || undefined;
-    const extractedSpeech =
+    const extractedDtmf = (
+      typeof body.dtmf === 'string' ? body.dtmf : body.dtmf?.digits || ''
+    ).trim() || undefined;
+    const dtmfTimedOut = Boolean(
+      typeof body.dtmf === 'object' && (body.dtmf as any)?.timed_out === true,
+    );
+    const extractedSpeech = (
       typeof body.speech === 'string'
         ? body.speech
-        : body.speech?.results?.[0]?.text || undefined;
+        : body.speech?.results?.[0]?.text || ''
+    ).trim() || undefined;
 
     const callerNum = body.from || body.to;
     const res = await this.handleRegionalJsonVoiceWebhook('VONAGE_VOICE', {
@@ -1871,22 +1876,21 @@ export class VoiceService {
       speech: extractedSpeech,
     });
 
-    const cfg = loadAppConfig();
-    const webhookUrl = `${cfg.apiUrl.replace(/\/+$/, '')}/api/v1/voice/vonage/webhook${
-      mode || lang
-        ? `?mode=${encodeURIComponent(mode || 'CITIZEN_ASSIST')}&lang=${encodeURIComponent(lang || 'en')}`
-        : ''
-    }`;
-
-    const isInitialGreeting = !extractedDtmf && !extractedSpeech;
-    const spokenText =
-      isInitialGreeting && (mode === 'LAWYER_RESEARCH' || mode === 'EVIDENCE_PREP')
-        ? 'Welcome to JusticeLine Africa Lawyer Research and Evidence Assistant. Speak your legal research question, statutory penalty check, or evidence question after the beep, and our verified Nigerian statutory AI will answer you live.'
-        : res.say;
-
     const detectedVoiceLang = String(
       (res as any).selectedLanguage || lang || 'en',
     ).toLowerCase();
+
+    const cfg = loadAppConfig();
+    const webhookUrl = `${cfg.apiUrl.replace(/\/+$/, '')}/api/v1/voice/vonage/webhook?mode=${encodeURIComponent(mode || 'CITIZEN_ASSIST')}&lang=${encodeURIComponent(detectedVoiceLang)}`;
+
+    const isInitialGreeting = !extractedDtmf && !extractedSpeech && !dtmfTimedOut;
+    const spokenText =
+      dtmfTimedOut && !extractedDtmf && !extractedSpeech
+        ? 'I did not hear a response. Please press 1 or say English, press 2 or say Hausa, press 3 or say Yoruba, press 4 or say Igbo, press 5 or say Fulfulde, or press 6 or say Pidgin.'
+        : isInitialGreeting && (mode === 'LAWYER_RESEARCH' || mode === 'EVIDENCE_PREP')
+          ? 'Welcome to JusticeLine Africa Lawyer Research and Evidence Assistant. Speak your legal research question, statutory penalty check, or evidence question after the beep, and our verified Nigerian statutory AI will answer you live.'
+          : res.say;
+
     const geminiCfg = await this.settings.getDecryptedProviderConfig('GEMINI_AI');
     const useHumanAudioStream = Boolean(geminiCfg && geminiCfg.enabled !== false && geminiCfg.apiKey);
 
